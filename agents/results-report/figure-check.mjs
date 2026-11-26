@@ -78,6 +78,7 @@ function baseQualifier(kind, before, after, current) {
   if (b.slice(-30).includes("first reported")) return "first reported";
   if (kind === "pct" && a.slice(0, 20).includes("vs consensus")) return "vs consensus";
   if (/consensus( of)?\s*$/.test(b)) return "consensus";
+  if (/\bconsensus(?:\s+(?!(?:was|were|is|of)\b)[a-z0-9&()\-]+){1,4}\s+of\s*$/.test(b)) return "consensus";
   const prior = after.match(PRIOR_PERIOD);
   if (prior && !current.includes(prior[1])) return "prior period";
   if (/^\s*(a year earlier|a year ago|in the same period last year)\b/.test(a) || /\(last year\s*$/.test(b)
