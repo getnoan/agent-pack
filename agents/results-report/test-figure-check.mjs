@@ -101,6 +101,13 @@ ok("…and its low end written as current does not", traceFigures("Adjusted EBIT
 const headline = traceFigures("Adjusted EPS of $1.12 against consensus of $79.0 million · Total revenue of $80.4 million.", facts);
 ok("a \"·\" separates figures, so consensus revenue next to EPS takes EPS's words and does not trace",
    headline.untraced.length === 1 && headline.untraced[0].raw === "$79.0 million", JSON.stringify(headline.untraced.map(f => `${f.raw} ${f.label}`)));
+const named = traceFigures("Total revenue was $80.4 million, against consensus total revenue of $79.0 million.", facts);
+ok("a measure named between \"consensus\" and \"of\" is still a consensus figure",
+   named.untraced.length === 0 && named.traced.some(f => f.raw === "$79.0 million" && f.qualifier === "consensus"), JSON.stringify(named.untraced.map(f => `${f.raw} ${f.qualifier}`)));
+ok("…and the current value in that place does not trace", traceFigures("Total revenue was ahead of consensus total revenue of $80.4 million.", facts).untraced.length === 1);
+ok("…but a figure after \"consensus,\" or \"consensus.\" keeps its own basis",
+   traceFigures("Revenue beat consensus, with net income of $9.8 million.", facts).untraced.length === 0
+   && traceFigures("Revenue beat consensus. Net income was $9.8 million.", facts).untraced.length === 0);
 const dividends = [{ id: "f-div", block: "Capital Returns", content: `${HEADER}\n- Dividends: $0.38 per share, $6.6M in total` }];
 ok("\"totaled\" reads as total", traceFigures("Dividends totaled $6.6 million.", dividends).untraced.length === 0);
 
