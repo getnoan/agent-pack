@@ -45,6 +45,8 @@ export const PRICING = {
     "claude-sonnet-5-5": { in: 2, out: 10, cacheRead: 0.2 },
     "claude-sonnet-5":   { in: 2, out: 10 },
     "claude-sonnet-4-6": { in: 3, out: 15 },
+    // Prompts up to 100,000 tokens; above that every rate is 5x.
+    "claude-haiku-5-5":  { in: 0.1, out: 0.5 },
     "claude-haiku-4-5":  { in: 1, out: 5 },
   },
   // ~Creator tier $/char at list. An install on a grant or a flat plan sets

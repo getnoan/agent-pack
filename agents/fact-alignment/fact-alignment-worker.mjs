@@ -17,7 +17,7 @@
  *      on or before today — stable regardless of exactly when this script executes),
  *      skipping this project's own automation report notes.
  *   3. Resolve in-scope stacks/blocks (in_use_only, unioned with relevantStackSlugs) and
- *      the full facts sweep; compute gaps (in-scope blocks with no fact) and the stray-fact
+ *      the full facts sweep; compute gaps (in-scope blocks with no fact, default blocks excluded) and the stray-fact
  *      anomaly (a fact sitting on an out-of-scope block) deterministically.
  *   4. Hand all of that to Claude (fact-alignment-agent.mjs, no tools) for gap-fill
  *      drafting, contradiction/overlap detection, and candidate-fact drafting.
@@ -385,12 +385,18 @@ async function fetchGrowthTeamEmails() {
     .filter(Boolean);
 }
 
-// Gaps are in-scope blocks with no fact, minus the ones a person has marked deliberately empty.
+// Gaps are in-scope blocks with no fact, minus the ones a person has marked deliberately empty
+// and the default blocks NOAN ships with every project.
 // The skipped ones are counted rather than dropped silently, so the report can say they exist.
 export function partitionGaps(inScopeBlocks, factsByBlock, deliberatelyEmptySlugs = []) {
   const skip = new Set(deliberatelyEmptySlugs);
   const empty = inScopeBlocks.filter(b => !factsByBlock.has(b.slug));
-  return { gapBlocks: empty.filter(b => !skip.has(b.slug)), skippedEmpty: empty.filter(b => skip.has(b.slug)) };
+  const unmarked = empty.filter(b => !skip.has(b.slug));
+  return {
+    gapBlocks: unmarked.filter(b => !b.managed),
+    skippedEmpty: empty.filter(b => skip.has(b.slug)),
+    emptyDefaults: unmarked.filter(b => b.managed),
+  };
 }
 
 /* ---------------- main ---------------- */
@@ -443,7 +449,7 @@ async function main() {
   // is enforced, wherever it lives (fact-size-check.mjs).
   const factSizes = factSizeFindings([...factsByBlock.values()], { registry: registrySlugs() });
   log(`  fact sizes: ${factSizes.length ? factSizes.map(f => `${f.slug} ${f.chars} (${f.level})`).join(", ") : "every fact under the warning line"}`);
-  const { gapBlocks, skippedEmpty } = partitionGaps(inScopeBlocks, factsByBlock, updatedDeliberatelyEmptyBlockSlugs);
+  const { gapBlocks, skippedEmpty, emptyDefaults } = partitionGaps(inScopeBlocks, factsByBlock, updatedDeliberatelyEmptyBlockSlugs);
   // BlockListItem.stack only carries {id,slug} — resolve display titles via the stack map.
   const stackTitleOf = b => stackTitleBySlug.get(b.stack?.slug) || b.stack?.slug || "unknown stack";
   const filledInScopeBlocks = inScopeBlocks
@@ -456,7 +462,7 @@ async function main() {
   if (fieldsBound.size) log(`  ${fieldsBound.size} gap(s) rendered by an app as Label: value fields: ${[...fieldsBound.values()].map(f => `${f.title} in "${f.app}"`).join(", ")}`);
 
   const anomalies = await computeAnomalies(factsByBlock, inScopeBlocks);
-  log(`  ${inScopeBlocks.length} in-scope block(s), ${gapBlocks.length} gap(s) (${skippedEmpty.length} more marked deliberately empty), ${anomalies.length} anomal(y/ies)`);
+  log(`  ${inScopeBlocks.length} in-scope block(s), ${gapBlocks.length} gap(s) (${skippedEmpty.length} more marked deliberately empty, ${emptyDefaults.length} empty default block(s) left out), ${anomalies.length} anomal(y/ies)`);
 
   // 4. Model synthesis
   const result = await runFactAlignmentAgent({
@@ -499,7 +505,7 @@ async function main() {
   const applicableCount = manifest.entries.filter(e => e.applicable).length;
   log(`  manifest ${manifest.windowKey}: ${manifest.entries.length} recommendation(s), ${applicableCount} with a concrete block + drafted content`);
 
-  const reportOpts = { windowLabel, result, manifest, site, missingFactReviewTag, malformedCaptures, unresolvedDismissals, factSizes, deliberatelyEmptyCount: skippedEmpty.length, emptyRecipients: false };
+  const reportOpts = { windowLabel, result, manifest, site, missingFactReviewTag, malformedCaptures, unresolvedDismissals, factSizes, deliberatelyEmptyCount: skippedEmpty.length, emptyDefaultCount: emptyDefaults.length, emptyRecipients: false };
   // The email carries the report in full. The note is the same report with its quoted bodies
   // clipped to whatever fits the note character cap — see renderReportForNote. Both are
   // rendered here so the dry-run shows exactly what each channel would receive.
