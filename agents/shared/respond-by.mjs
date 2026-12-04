@@ -69,6 +69,9 @@ export const LANE_RESPONSE = {
   get "fda-escalation"() { return `Comment on this task starting "@${agentName()}" with the answer for the customer, and ${pronouns().subj} ${pronouns().verb("email")} them from it on the next poll. Do not re-assign ${pronouns().obj} first: a re-assign sends without your answer.`; },
   get "pr-review"() { return `Nothing comes back to ${agentName()} here — this verdict is a PR review. Push a fix and ${pronouns().subj} ${pronouns().verb("review")} again on the next push; apply the override-review-gate label if a human is taking the call.`; },
   get "course"() { return `Fix what this task names, then start the course again by telling ${agentName()} (or the customer) RESUME — that is the hand-back, not a re-assign.`; },
+  get "partner-payouts"() { return `A payout approver comments "approve $<total>" with the exact total in the plan, and ${agentName()} sends the transfers on the next poll. Comment "hold" to stop the month; the balances carry. Nothing else approves it.`; },
+  get "partner-accreditation"() { return `Nothing comes back to ${agentName()} here: tag each partner "Accredited Partner" yourself and close this task.`; },
+  get "partner-accreditation-cure"() { return `Comment "send" and ${agentName()} emails the firm its 30-day notice (s.3.2) on the next poll; comment "hold" to send nothing. When the 30 days are up, ${agentName()} checks again and comments here. Removing the tag stays with you.`; },
   get "ci-alert"() { return `Nothing comes back to ${agentName()} — fix what this task names and close it yourself. A repeat failure appends a run line here rather than filing a second task.`; },
 };
 

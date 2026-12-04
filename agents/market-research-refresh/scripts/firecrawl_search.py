@@ -20,7 +20,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
-FIRECRAWL_BASE = "https://api.firecrawl.dev/v1"
+FIRECRAWL_BASE = "https://api.firecrawl.dev/v2"
 DEFAULT_LIMIT = 4
 MARKDOWN_CHAR_CAP = 8000  # keeps per-source content bounded; full page rarely needed for a fact refresh
 
@@ -95,7 +95,7 @@ def search(query, limit):
         raise FirecrawlHTTPError("200-with-error", json.dumps(response), where)
     accessed_at = datetime.now(timezone.utc).isoformat()
     results = []
-    for item in response.get("data", []):
+    for item in (response.get("data") or {}).get("web") or []:
         markdown = item.get("markdown") or ""
         results.append({
             "url": item.get("url"),

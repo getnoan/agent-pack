@@ -38,7 +38,7 @@
 import { createHash, createHmac } from "node:crypto";
 import fs from "node:fs";
 import { pathToFileURL } from "node:url";
-import { noanGet, noanGetAll, noanPost, noanPatch, allTasksOnce, findTagId, findContactByEmail, postNote, assertNoanKey, parkForHuman } from "../shared/noan.mjs";
+import { noanGet, noanGetAll, noanPost, noanPatch, allTasksOnce, findOpenTaskByExternalId, findTagId, findContactByEmail, postNote, assertNoanKey, parkForHuman } from "../shared/noan.mjs";
 import { buildDetails, appendRun, runLine, runUrl } from "./task-run-lines.mjs";
 import { verdictFromComments, approvalBindingsOk } from "../shared/newsletter-approval.mjs";
 import { defaultCommanders, normalizeComments } from "../shared/task-comments.mjs";
@@ -728,7 +728,7 @@ async function fileRefusalTask(cfg, { assetId, title, reason, fix }) {
   const line = runLine("refused", runUrl());
   const assignees = String(process.env.NEWSLETTER_ASSIGNEES || "").split(",").map(x => x.trim()).filter(Boolean);
   try {
-    const open = (await allTasksOnce()).find(t => t.externalId === ext && !t.completed && t.status !== "done");
+    const open = await findOpenTaskByExternalId(ext);
     if (open) {
       await noanPatch(`/tasks/${open.id}`, { details: appendRun(open.details, line) });
       // unassign:false — the owner stays on it and the agent is not on it to drop.
@@ -777,7 +777,7 @@ async function fileReadyTask(cfg, { assetId, title, tag, count, version, weekly 
   const pick = weekly && process.env.NEWSLETTER_WEEKLY_ASSIGNEES ? process.env.NEWSLETTER_WEEKLY_ASSIGNEES : process.env.NEWSLETTER_ASSIGNEES;
   const assignees = String(pick || "").split(",").map(x => x.trim()).filter(Boolean);
   try {
-    const open = (await allTasksOnce()).find(t => t.externalId === ext && !t.completed && t.status !== "done");
+    const open = await findOpenTaskByExternalId(ext);
     if (open) {
       await noanPatch(`/tasks/${open.id}`, { title: taskTitle, details: appendRun(open.details, line) });
       await parkForHuman(open, { lane: "eng", agent: "newsletter", assignees, reason: what, unassign: false, log });
@@ -807,7 +807,7 @@ async function fileReadyTask(cfg, { assetId, title, tag, count, version, weekly 
 async function closeRefusalTask(assetId) {
   const ext = refusalTaskExternalId(assetId);
   try {
-    const open = (await allTasksOnce()).find(t => t.externalId === ext && !t.completed && t.status !== "done");
+    const open = await findOpenTaskByExternalId(ext);
     if (!open) return null;
     await noanPatch(`/tasks/${open.id}`, { completed: true, status: "done" });
     log(`  board: closed refusal task ${open.id} — the issue went out`);

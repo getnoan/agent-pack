@@ -645,9 +645,7 @@ export async function tasksTagged(tagName, { status = null, getAll = noanGetAll,
 
 /** Every task, fetched at most ONCE per process and deduped by id.
  *
- *  The API does not enforce externalId uniqueness, so "have I already filed
- *  this?" is an explicit lookup — and a board of any size is several pages, so a
- *  caller that checks per item would re-page the whole board every time.
+ *  For a caller that filters the whole board itself.
  *
  *  Deduped because noanGetAll does not: paginated task fetches have been
  *  observed returning the same row twice (the board sweep dedupes for the
@@ -668,62 +666,53 @@ export async function allTasksOnce() {   // per PROCESS RUN — never invalidate
  *  sees it without another fetch.
  *
  *  Takes the externalId rather than trusting the create response to echo it:
- *  without it the cached row would never match findTaskByExternalId. */
+ *  without it the cached row would never match a search by externalId. */
 export function rememberTask(task, externalId = null) {
   if (!_taskCache || !task?.id) return;
   _taskCache.push(task.externalId ? task : { ...task, externalId });
 }
 
-/** Existing task carrying this externalId, or null. */
-export async function findTaskByExternalId(ext) {
-  return (await allTasksOnce()).find(t => t.externalId === ext) || null;
+async function tasksByExternalId(ext) {
+  const qs = new URLSearchParams({ external_id: ext, per_page: "100" });
+  return (await noanGetAll(`/tasks?${qs}`)).filter(t => t.externalId === ext);
 }
 
-/** Like findTaskByExternalId, but ignoring allTasksOnce's per-process cache.
- *
- *  For a LONG-LIVED service: that cache is
- *  never invalidated, so in a process that has been up for hours it answers from
- *  a snapshot taken at startup - which is exactly the wrong answer for "did a
- *  previous attempt already file this?".
- *
- *  It pages the whole board, because GET /tasks?externalId=... ignores the
- *  parameter and returns the entire board at HTTP 200. Do not call it on a
- *  happy path, only where a retry is already known to be in progress. */
-export async function findTaskByExternalIdFresh(externalId) {
-  return (await noanGetAll(`/tasks?per_page=100`)).find(t => t.externalId === externalId) || null;
+/** Existing task carrying this externalId, or null. The match is exact and
+ *  covers done tasks. Several tasks can share one externalId, and this returns
+ *  the first the API lists. */
+export async function findTaskByExternalId(ext) {
+  return (await tasksByExternalId(ext))[0] || null;
+}
+
+/** The open task carrying this externalId, or null. A closed task and the one
+ *  filed when its finding came back share an externalId. */
+export async function findOpenTaskByExternalId(ext) {
+  return (await tasksByExternalId(ext)).find(t => !t.completed && t.status !== "done") || null;
 }
 
 /**
  * Create a task only if one with this externalId is not already there.
  *
- * An externalId alone does not dedupe: NOAN does not enforce its uniqueness,
- * and GET /tasks?externalId=... silently returns the WHOLE board. The key only
- * works with a lookup, and the only lookup is paging the board.
+ * An externalId alone does not dedupe: NOAN does not enforce its uniqueness.
+ * The key only works with a lookup, and this reads GET /tasks?external_id=...
+ * before it writes.
  *
  * Use this where a create can genuinely be retried for the same logical event -
  * a cron that may run twice, an HTTP handler a client may call again, a queue
  * item whose work was abandoned mid-flight. Do NOT reach for it reflexively: a
  * create already guarded by a state ledger, or one whose externalId is a label
  * rather than an identity (social posts carry social:<date>:<pillar> and there
- * are up to ten a day, by design), does not need it and pays a board scan for
+ * are up to ten a day, by design), does not need it and pays a request for
  * nothing.
- *
- * `fresh` decides which board it reads. The default uses allTasksOnce's
- * per-process cache, which is right for a cron worker that starts, runs and
- * exits. A LONG-LIVED service must pass fresh: true - that cache is never
- * invalidated, so an hours-old snapshot would miss exactly the task the retry
- * is looking for.
  *
  * @returns {{task: object, created: boolean, id: string}} - `created: false`
  *          means one was already there and nothing was written.
  */
-export async function createTaskOnce(body, { fresh = false, log = () => {} } = {}) {
+export async function createTaskOnce(body, { log = () => {} } = {}) {
   const externalId = body?.externalId;
   if (!externalId) throw new Error("createTaskOnce needs an externalId - without one there is nothing to dedupe on");
 
-  const existing = fresh
-    ? await findTaskByExternalIdFresh(externalId)
-    : await findTaskByExternalId(externalId);
+  const existing = await findTaskByExternalId(externalId);
   if (existing) {
     log(`  task ${externalId} already exists (${existing.id}) - not creating a second`);
     return { task: existing, created: false, id: existing.id };
