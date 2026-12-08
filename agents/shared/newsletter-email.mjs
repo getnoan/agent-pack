@@ -80,8 +80,10 @@ export const NL_TITLE_FACE = `'Tusker Grotesk','Aktiv Grotesk',Impact,'Helvetica
  * Leading follows the site's fluid scale (its stylesheet), which loosens as
  * size drops: display 48-96px is 1.08, h1 36-60px is 1.1. This title is 40px,
  * so it sits in the h1 band. Tracking -0.01em matches the site's .font-display.
+ * Weight 400 because it sits in an <h1>, which clients make bold, and the only Tusker loaded is 400: a synthetic bold
+ * thickens every letter until the gaps close.
  */
-export const NL_TITLE_TYPE = "font-size:40px;line-height:1.1;letter-spacing:-0.01em;text-transform:uppercase;";
+export const NL_TITLE_TYPE = "font-size:40px;line-height:1.1;font-weight:400;letter-spacing:-0.01em;text-transform:uppercase;";
 
 /*
  * Every body element's style, once. Used inline on the element (the copy every
@@ -194,6 +196,16 @@ const RX = {
 export const BUTTON_MAX = 40;
 export const BARE_HEAD_MAX = 70;
 
+/**
+ * The NOAN editor saves a pasted picture line as `!\\[alt\\]([url](url))`, escaping the brackets and linking the URL.
+ * Put it back to `![alt](url)` so it reads as the picture it was.
+ */
+export function unescapeImageLine(line) {
+  return line
+    .replace(/^!\\\[(.*?)\\\]\(/, (_, alt) => `![${alt.replace(/\\([\[\]])/g, "$1")}](`)
+    .replace(/^(!\[[^\]]*\])\(\[(\S+?)\]\(\2\)\)$/, "$1($2)");
+}
+
 function kindOf(stripped) {
   if (!stripped) return "blank";
   if (RX.fence.test(stripped)) return "fence";
@@ -251,7 +263,7 @@ export function parseIssue(md, { promote = true } = {}) {
 
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
-    const stripped = raw.trim();
+    const stripped = unescapeImageLine(raw.trim());
     const kind = kindOf(stripped);
 
     if (kind !== "table") flushTable();

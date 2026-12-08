@@ -17,7 +17,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
-FIRECRAWL_BASE = "https://api.firecrawl.dev/v1"
+FIRECRAWL_BASE = "https://api.firecrawl.dev/v2"
 MARKDOWN_CHAR_CAP = 8000
 
 

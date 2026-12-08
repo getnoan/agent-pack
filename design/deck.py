@@ -376,17 +376,13 @@ def find_task_by_external_id(cfg, ext):
     this check a retried deck send would create a SECOND follow-up task, and
     the follow-up agent would mail the prospect twice.
     """
-    page = 1
-    while page <= 20:
-        status, data = http("GET", f"{cfg['noan_base']}/tasks?page={page}&per_page=100", noan_headers(cfg))
-        if not (200 <= status < 300):
-            return None
-        for t in (data or {}).get("items", []):
-            if t.get("externalId") == ext:
-                return t
-        if not ((data or {}).get("links") or {}).get("next"):
-            return None
-        page += 1
+    query = urllib.parse.urlencode({"external_id": ext, "per_page": 100})
+    status, data = http("GET", f"{cfg['noan_base']}/tasks?{query}", noan_headers(cfg))
+    if not (200 <= status < 300):
+        return None
+    for t in (data or {}).get("items", []):
+        if t.get("externalId") == ext:
+            return t
     return None
 
 
