@@ -47,12 +47,16 @@ const RUN_STAMP_RX = /^\[run ([^\]]+)\]/m;
  *  all night should read as "Failed 14 times since 02:00", not as fourteen
  *  lines that push the instructions off the task. */
 export function appendRun(existing, line, cap = DETAILS_CAP) {
-  let text = String(existing || "").trimEnd();
+  const text = String(existing || "").trimEnd();
   const prior = text.match(RUNS_MARKER_RX);
   const since = prior ? prior[2] : (text.match(RUN_STAMP_RX)?.[1] || line.match(RUN_STAMP_RX)?.[1] || "this run");
   const marker = `Failed ${(prior ? parseInt(prior[1], 10) : 1) + 1} times since ${since}`;
-  text = prior ? text.replace(RUNS_MARKER_RX, marker) : `${marker}\n\n${text}`;
-  text = `${text}\n${line}`;
+  return appendLine(prior ? text.replace(RUNS_MARKER_RX, marker) : `${marker}\n\n${text}`, line, cap);
+}
+
+/** A run that is not a failure leaves the tally alone. */
+export function appendLine(existing, line, cap = DETAILS_CAP) {
+  let text = `${String(existing || "").trimEnd()}\n${line}`;
   while (text.length > cap) {
     const m = text.match(/^\[run [^\n]*\n?/m);
     if (!m) return text.slice(0, cap);
