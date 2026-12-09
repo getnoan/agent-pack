@@ -1193,14 +1193,19 @@ export function resolveParkAssignees({ lane, agent, requesterEmail = null, assig
  * also needs its lane tag ("customer success") must not make two merge
  * calls from a stale `tags: []`, because the second would drop the first.
  *
- * Returns { tagged, moved, assigned: [ids], source, errors: [] }. Never
- * throws. `dryRun` resolves and logs, writes nothing.
+ * A non-empty `reason` is also posted on the task as a comment, with `detail`
+ * (a rejected draft, say) below it. Pass `comment: false` when the caller
+ * already explains the park on the task, or the task was just created with the
+ * reason in its description.
+ *
+ * Returns { tagged, moved, assigned: [ids], commented, source, errors: [] }.
+ * Never throws. `dryRun` resolves and logs, writes nothing.
  */
 export async function parkForHuman(task, {
-  lane = null, agent = null, reason = "", requesterEmail = null, assignees = null,
+  lane = null, agent = null, reason = "", detail = "", comment = true, requesterEmail = null, assignees = null,
   unassign = true, extraTags = [], dryRun = false, log = console.log,
 } = {}) {
-  const out = { tagged: false, moved: false, assigned: [], source: "none", notifiedSlack: false, errors: [] };
+  const out = { tagged: false, moved: false, assigned: [], commented: false, source: "none", notifiedSlack: false, errors: [] };
   if (!task?.id) { out.errors.push("no task id"); return out; }
   const who = resolveParkAssignees({ lane, agent, requesterEmail, assignees });
   out.source = who.source;
@@ -1226,6 +1231,11 @@ export async function parkForHuman(task, {
     await noanPut(`/tasks/${task.id}/assignees`, { assigneeIds: next });
     out.assigned = next;
   } catch (e) { out.errors.push(`assignees: ${e.message}`); log(`  warn: [${label}] could not write assignees on ${task.id}: ${e.message}`); }
+  if (comment && String(reason).trim()) {
+    const body = `Needs a human: ${String(reason).trim()}${String(detail).trim() ? `\n\n${String(detail).trim()}` : ""}`;
+    try { await postTaskComment(task.id, body); out.commented = true; }
+    catch (e) { out.errors.push(`comment: ${e.message}`); log(`  warn: [${label}] could not comment the park reason on ${task.id}: ${e.message}`); }
+  }
   /* A task born in a Slack thread is answered IN that thread, whichever lane
    * parks it. It lives here because every park goes through parkForHuman.
    *

@@ -98,7 +98,7 @@ const APPROVE_HOW = `To save it as an asset, comment \`approve\` on this task (c
 
 async function fileTask({ externalId, title, details, reason }) {
   const { id, created } = await createTaskOnce({ title, details, status: "backlog", externalId }, { log });
-  if (created) await parkForHuman({ id, tags: [], assignees: [] }, { lane: "eng", agent: AGENT, reason, log });
+  if (created) await parkForHuman({ id, tags: [], assignees: [] }, { comment: false, lane: "eng", agent: AGENT, reason, log });
   return { id, created };
 }
 

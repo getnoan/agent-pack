@@ -1207,7 +1207,7 @@ async function scanSupportTasks(getContacts, state) {
     if (DRY_RUN) { log(`  dry-run: would park ${task.id}: ${reason}`); return; }
     try { await postTaskComment(task.id, `Parked: ${reason} Then re-assign me to the task and I will open the conversation.`); }
     catch (e) { log(`  warn: park note failed: ${e.message}`); }
-    await parkForHuman(task, { lane: "cs", agent: "reply", assignees: HUMAN_ASSIGNEES, reason, log });
+    await parkForHuman(task, { comment: false, lane: "cs", agent: "reply", assignees: HUMAN_ASSIGNEES, reason, log });
     await escalate({
       inbound: { id: `task:${task.id}:${new Date().toISOString().slice(0, 10)}:${createHash("sha256").update(reason).digest("hex").slice(0, 12)}`, from: "(support task)", subject: task.title },
       body: task.details || "", contact, reason, sourceTask: task,
@@ -1332,7 +1332,7 @@ async function settleExpiredCaseTasks(state) {
       if (DRY_RUN) { log(`  dry-run: would comment and park ${task.id}`); continue; }
       try { await postTaskComment(task.id, expiredCaseComment(kase, { agentName: AGENT_NAME, expiryDays: CASE_EXPIRY_DAYS })); }
       catch (e) { log(`  warn: expired-case comment failed on ${task.id}: ${e.message}`); }
-      await parkForHuman(task, { lane: "cs", agent: "reply", assignees: HUMAN_ASSIGNEES, reason: "support case expired with no reply", log });
+      await parkForHuman(task, { comment: false, lane: "cs", agent: "reply", assignees: HUMAN_ASSIGNEES, reason: "support case expired with no reply", log });
     }
     if (!DRY_RUN) kase.taskSettled = "parked";
   }
