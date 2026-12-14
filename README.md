@@ -263,7 +263,8 @@ agent takes the cautious default.
 ### Sending a newsletter
 
 An issue is one NOAN asset tagged `Newsletter`: its title is the subject, its
-description the headline, its text the body. The audience is everyone carrying a
+description the headline, its text the body. It sends the asset's latest
+version, so an issue does not need to be published in NOAN. The audience is everyone carrying a
 contact tag, minus anyone tagged `Unsubscribed`. Run `seed-newsletter.mjs` once
 first; it creates both tags and the ledger.
 
@@ -316,7 +317,8 @@ becomes a task naming the figures instead. Comment `approve` on the task (people
 `COMMANDERS` only) and the next run saves the draft as an asset, with the ids of the facts it
 came from in the asset's prompt. Comment `no` to drop it. When a fact the saved report came
 from changes, the scheduled run drafts it again and files a new task, and approving that adds
-a version to the same asset. The schedule runs dry until you set `DRY_RUN` to `0`.
+a version to the same asset. The asset stays a draft in NOAN, so nothing shows it publicly
+until someone publishes it there. The schedule runs dry until you set `DRY_RUN` to `0`.
 
 ### Scheduling meetings
 
