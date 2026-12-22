@@ -20,6 +20,7 @@ import { LABEL_SPECIFIC, LABEL_DECISION, handleFooter } from "../shared/report-h
 import { renderFactSizes, factSizesSummary } from "./fact-size-check.mjs";
 import { NOTE_CONTENT_CAP } from "../shared/noan.mjs";
 import { fieldsDraftRule } from "./space-fields.mjs";
+import { renderBlockComments, blockCommentsSummary } from "./fact-alignment-comments.mjs";
 
 const MODEL = process.env.FACT_ALIGNMENT_MODEL || "claude-opus-5";
 
@@ -569,7 +570,7 @@ function renderExcerptPair(targetSlug, oldExcerpt, newExcerpt, bodyBudget = null
   ].join("\n");
 }
 
-export function renderReport({ windowLabel, result, manifest, site, missingFactReviewTag, malformedCaptures = [], unresolvedDismissals = [], factSizes = [], deliberatelyEmptyCount = 0, emptyDefaultCount = 0, emptyRecipients, bodyBudget = null }) {
+export function renderReport({ windowLabel, result, manifest, site, missingFactReviewTag, malformedCaptures = [], unresolvedDismissals = [], factSizes = [], deliberatelyEmptyCount = 0, emptyDefaultCount = 0, emptyRecipients, blockComments = null, bodyBudget = null }) {
   const candidates = genuineCandidates(result);
 
   // Ids are assigned by position, so a manifest that doesn't line up with what's about to
@@ -603,6 +604,7 @@ export function renderReport({ windowLabel, result, manifest, site, missingFactR
   if (deliberatelyEmptyCount) summaryLines.push(`${deliberatelyEmptyCount} empty block(s) marked deliberately empty were left out of Gaps.`);
   if (emptyDefaultCount) summaryLines.push(`${emptyDefaultCount} empty default block(s) that NOAN ships with every project were left out of Gaps.`);
   if (factSizesSummary(factSizes)) summaryLines.push(factSizesSummary(factSizes));
+  if (blockComments && blockCommentsSummary(blockComments)) summaryLines.push(blockCommentsSummary(blockComments));
   if (unresolvedDismissals.length) summaryLines.push(`${unresolvedDismissals.length} dismissal task(s) name an id no retained report has, so they were left open: ${unresolvedDismissals.map(d => d.id).join(", ")}.`);
   if (malformedCaptures.length) summaryLines.push(`${malformedCaptures.length} backlog task(s) look like a fact capture but do not carry the \`[Fact Candidate]\` title prefix, so they were not picked up — see Malformed Captures.`);
 
@@ -647,6 +649,8 @@ export function renderReport({ windowLabel, result, manifest, site, missingFactR
         return `- ${tag("candidate", i)}Source: ${sourceLabel}\n  Target: ${target}\n\n${body}${decisionLine("candidate", i)}`;
       }).join("\n\n")
     : "No genuine candidate facts this run.");
+
+  if (blockComments) parts.push(...renderBlockComments(blockComments));
 
   // Reported only when there is something to report: a standing empty section trains the
   // reader to skim past it, and this one only matters on the runs where it is not empty.

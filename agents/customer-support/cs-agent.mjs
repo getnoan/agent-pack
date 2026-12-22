@@ -12,11 +12,12 @@
  *   action escalate — send a short holding message, close as needs-human
  */
 
-import { noanGet, noanGetAll, searchContacts, companyName } from "../shared/noan.mjs";
+import { noanGet, searchContacts, companyName } from "../shared/noan.mjs";
 import { agentName as defaultAgentName, linkRule } from "../shared/required-env.mjs";
 
 import { postMessages } from "../shared/anthropic.mjs";
-import { factsForModel, modelCap } from "./capabilities.mjs";
+import { modelCap } from "./capabilities.mjs";
+import { customerSafeReader } from "./customer-safe-reads.mjs";
 
 const MODEL = process.env.CS_MODEL || "claude-opus-5";
 // Claude Opus 5 has thinking on by default. Keep it explicit (adaptive, low
@@ -87,17 +88,15 @@ const TOOLS = [
   },
 ];
 
-async function execTool(name, input) {
+async function execTool(name, input, reader) {
   switch (name) {
     case "list_blocks": {
-      const q = input.title ? `?title=${encodeURIComponent(input.title)}&per_page=100` : `?per_page=100`;
-      const items = await noanGetAll(`/blocks${q}`);
-      return items.map(b => ({ slug: b.slug, title: b.title, stack: b.stack?.slug }));
+      return reader.listBlocks(input.title);
     }
     case "get_facts": {
       const out = {};
       for (const s of input.block_slugs || []) {
-        const res = await factsForModel(s);
+        const res = await reader.facts(s);
         out[s] = (res.items || []).map(f =>
           f.content.length > modelCap(s, 40000) ? f.content.slice(0, modelCap(s, 40000)) + "\n[...fact truncated]" : f.content);
       }
@@ -179,6 +178,7 @@ function buildUserPrompt({ inbound, body, contact, caseData, openerNote, outreac
 }
 
 export async function runSupportAgent({ inbound, body, contact, brain, caseData = null, openerNote = null, outreach = null, memoContext = null, agentName = defaultAgentName() }) {
+  const reader = customerSafeReader([brain]);
   const system = buildSystemPrompt(brain, agentName, await companyName());
   const messages = [{ role: "user", content: buildUserPrompt({ inbound, body, contact, caseData, openerNote, outreach, memoContext }) }];
 
@@ -207,7 +207,7 @@ export async function runSupportAgent({ inbound, body, contact, brain, caseData 
     for (const tu of toolUses) {
       if (tu.name === "submit_support") continue;
       let out;
-      try { out = await execTool(tu.name, tu.input || {}); }
+      try { out = await execTool(tu.name, tu.input || {}, reader); }
       catch (e) { out = { error: e.message }; }
       results.push({
         type: "tool_result", tool_use_id: tu.id,

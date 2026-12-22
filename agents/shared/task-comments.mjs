@@ -30,7 +30,7 @@
  * Edits do not re-wake; only a new comment does, since the cursor is createdAt.
  */
 
-import { verityIds } from "./noan.mjs";
+import { fleetIds } from "./noan.mjs";
 import { hasAgentMarker, verifyAgentComment, stripSignature } from "./agent-comment.mjs";
 import { parseRelayed, verifyRelayed } from "./slack-relayed.mjs";
 import { isTeammateEmail, agentName } from "./required-env.mjs";
@@ -66,7 +66,7 @@ export function commentText(c) {
 
 /** Normalise a task's comments: empties dropped, oldest first, each classified
  *  as teammate / self / external. */
-export function normalizeComments(task, { commanders = defaultCommanders(), selfIds = verityIds() } = {}) {
+export function normalizeComments(task, { commanders = defaultCommanders(), selfIds = fleetIds() } = {}) {
   const self = new Set(selfIds);
   const out = [];
   for (const c of task?.comments || []) {

@@ -44,18 +44,19 @@ import {
   noanPut,
   addTaskTags,
   assignVerity,
-  fetchContactMemos,
   assertNoanKey,
   postNote,
   findOrCreateContactByEmail,
+  findContactByEmail,
   senderDisplayName,
   parkForHuman,
   taskHasTag,
   postTaskComment,
-  unparkTask, assignResolvedOwner, companyName, backlogAndParked } from "../shared/noan.mjs";
+  unparkTask, handToHuman, companyName, backlogAndParked } from "../shared/noan.mjs";
+import { fetchContactContext, recordArrival, recordStatedTimeZone, writtenMemoId } from "./contact-facts.mjs";
 import { createHash } from "node:crypto";
 import { assertModelKey } from "../shared/anthropic.mjs";
-import { planQueuedTask, contactCreatePlan, warnUnregisteredTriggers } from "./command-queue.mjs";
+import { planQueuedTask, contactCreatePlan, warnUnregisteredTriggers, ownWords } from "./command-queue.mjs";
 import { runReplyAgent } from "./reply-agent.mjs";
 import { runCommandAgent } from "./command-agent.mjs";
 import { runSupportAgent } from "./cs-agent.mjs";
@@ -95,6 +96,7 @@ import { requireEnv, envList, envAddress, agentName as defaultAgentName, agentId
 import { USER_TAGS, isUserContact } from "./trigger-tags.mjs";
 import { stripHtml } from "./html-text.mjs";
 import { wakeGeneralWorker } from "./general-wake.mjs";
+import { stopIfSwitchedOff } from "../shared/agent-switch.mjs";
 
 const AGENT_NAME     = defaultAgentName();
 const TEST_RECIPIENT = process.env.TEST_RECIPIENT || null;
@@ -533,17 +535,18 @@ async function handleScheduleInit({ meta, body, senderEmail, externals, init, st
   const duration = init.duration_min && init.duration_min !== cfg.durationMin ? init.duration_min : cfg.durationMin;
   const firstName = init.prospect_first_name || prospect.split("@")[0];
   const requesterName = senderEmail.split("@")[0].replace(/^\w/, c => c.toUpperCase());
+  const company = await companyName();
 
   const listHtml = slots.map(s => `<li>${s.human}</li>`).join("");
   const listText = slots.map((s, i) => `${i + 1}. ${s.human}`).join("\n");
   const html =
     `<p>Hi ${firstName},</p>` +
-    `<p>I'm ${AGENT_NAME}, ${requesterName}'s assistant at NOAN — happy to find us a time${init.topic ? ` for ${init.topic}` : ""}. ` +
+    `<p>I'm ${AGENT_NAME}, ${requesterName}'s assistant at ${company} — happy to find us a time${init.topic ? ` for ${init.topic}` : ""}. ` +
     `Here are a few options (times in ${cfg.timeZone.replace("_", " ")}):</p>` +
     `<ul>${listHtml}</ul>` +
     `<p>Reply with whichever suits and I'll send a calendar invite. If none work, suggest a time and I'll check.</p>` +
     `<p>${AGENT_NAME}</p>`;
-  const text = `Hi ${firstName},\n\nI'm ${AGENT_NAME}, ${requesterName}'s assistant at NOAN. Options (times in ${cfg.timeZone}):\n\n${listText}\n\nReply with whichever suits and I'll send a calendar invite. If none work, suggest a time and I'll check.\n\n${AGENT_NAME}`;
+  const text = `Hi ${firstName},\n\nI'm ${AGENT_NAME}, ${requesterName}'s assistant at ${company}. Options (times in ${cfg.timeZone}):\n\n${listText}\n\nReply with whichever suits and I'll send a calendar invite. If none work, suggest a time and I'll check.\n\n${AGENT_NAME}`;
 
   // strip any pile of "Re:" and rebuild; a bare/empty subject gets a real one
   const coreSubj = (meta.subject || "").replace(/^\s*(re:\s*)+/i, "").trim();
@@ -683,6 +686,20 @@ function scheduleConstraints(verdict) {
   return c;
 }
 
+/** A time zone the person stated in their own words goes on their identity fact. Never blocks the reply. */
+async function rememberTimeZone({ verdict, body, senderEmail }) {
+  if (!verdict.prospect_timezone || !verdict.timezone_quote) return;
+  try {
+    const contact = await findContactByEmail(senderEmail);
+    if (!contact) return;
+    const zone = await recordStatedTimeZone(contact, {
+      zone: verdict.prospect_timezone, quote: verdict.timezone_quote, message: ownWords(body),
+      source: `[${AGENT_NAME}] Scheduling reply`,
+    });
+    if (zone) log(`  time zone ${zone} recorded on ${contact.id}`);
+  } catch (e) { log(`  warn: time zone not recorded: ${e.message}`); }
+}
+
 async function handleScheduleReply({ meta, body, senderEmail, state, mark }) {
   const cfg = await loadScheduleCfg();
   const thread = state.threads[senderEmail];
@@ -690,6 +707,7 @@ async function handleScheduleReply({ meta, body, senderEmail, state, mark }) {
     body, offeredSlots: thread.slots, timeZone: cfg.timeZone,
     senderEmail, receivedAtISO: meta.created_at || "",
   });
+  await rememberTimeZone({ verdict, body, senderEmail });
 
   const closeThread = (status) => { thread.status = status; thread.closedAt = new Date().toISOString(); };
   const tzHuman = cfg.timeZone.replace("_", " ");
@@ -766,7 +784,7 @@ async function handleScheduleReply({ meta, body, senderEmail, state, mark }) {
     const attendees = TEST_RECIPIENT ? [thread.requestedBy] : [thread.requestedBy, senderEmail];
     return createEvent({
       summary,
-      description: `Scheduled by ${AGENT_NAME} (NOAN) by email.`,
+      description: `Scheduled by ${AGENT_NAME} (${await companyName()}) by email.`,
       startISO, endISO, attendees, meet: cfg.meet, timeZone: cfg.timeZone,
       asUser: thread.requestedBy,
     });
@@ -955,7 +973,7 @@ async function handleSupportTurn({ meta, body, senderEmail, contact, state, mark
 
   let verdict;
   try {
-    const memoContext = await fetchContactMemos(contact.id);
+    const memoContext = await fetchContactContext(contact.id);
     verdict = await runSupportAgent({ inbound: meta, body, contact, brain, caseData: kase, openerNote, memoContext, agentName: AGENT_NAME });
   } catch (e) {
     await escalate({ inbound: meta, body, contact, reason: `Support agent failed: ${e.message}` });
@@ -1124,15 +1142,10 @@ async function handleFollowupReply({ meta, body, senderEmail, contact, sentOn, m
     });
     taskId = created?.task?.id || created?.id || null;
     if (taskId) {
-      try { await addTaskTags({ id: taskId, tags: [] }, "Sales"); }
-      catch (e) { log(`  warn: could not tag the Sales task: ${e.message}`); }
       // "a human should" needs to name one. A warm hand-raise is inbound
-      // sales, so the sales lane's owner.
-      // `keep` from the CREATE RESPONSE, not a re-read: PUT /assignees replaces
-      // the whole set, and externalId carries no uniqueness guarantee, so if a
-      // create ever answers with an existing row this stops us wiping whoever
-      // was already on it. Free: the object is already in hand.
-      await assignResolvedOwner(taskId, { lane: "sales", agent: "reply-followup", keep: (created?.task?.assignees || created?.assignees || []).map(a => a?.id).filter(Boolean), log });
+      // sales, so the sales lane's owner. The create response carries whoever is
+      // already on it, since PUT /assignees replaces the whole set.
+      await handToHuman(created?.task || taskId, { lane: "sales", agent: "reply-followup", extraTags: ["Sales"], log });
       try { await noanPut(`/tasks/${taskId}/contacts`, { contactIds: [contact.id] }); }
       catch (e) { log(`  warn: could not link the contact: ${e.message}`); }
     }
@@ -1235,7 +1248,7 @@ async function scanSupportTasks(getContacts, state) {
     const brief = guidance[task.id] ? `${task.details || ""}\n\nTeammate guidance (comments on the task):\n${guidance[task.id]}` : task.details;
     let verdict;
     try {
-      const memoContext = await fetchContactMemos(contact.id);
+      const memoContext = await fetchContactContext(contact.id);
       verdict = await runSupportAgent({
         inbound: { id: `task:${task.id}`, from: "(support task)", subject: task.title },
         body: "", contact, brain, memoContext,
@@ -1265,7 +1278,7 @@ async function scanSupportTasks(getContacts, state) {
       continue;
     }
     const resolved = verdict.action === "resolve";
-    const subject = outreachSubject(verdict, brief, "Checking in from NOAN");
+    const subject = outreachSubject(verdict, brief, `Checking in from ${await companyName()}`);
     if (DRY_RUN) {
       const joins = state.cases?.[contact.email.toLowerCase()]?.status === "open";
       log(`  dry-run: would send the ${verdict.action} outreach to ${contact.email}${joins ? ", joining its open case" : ""} — "${subject.slice(0, 80)}"`);
@@ -1520,6 +1533,7 @@ async function handleCommand({ meta, full, body, senderEmail, state, byEmail, ma
 /* ---------------- main ---------------- */
 
 async function main() {
+  await stopIfSwitchedOff(import.meta.url);
   // Addresses have no defaults in code (required-env.mjs). Check the one that
   // would otherwise fail silently — an escalation with nowhere to go is lost mail.
   requireEnv("ESCALATE_TO", "Where this agent forwards anything it cannot answer itself.");
@@ -1718,12 +1732,25 @@ async function main() {
         if (found.created) {
           markExtra.contactCreated = contact.id;
           log(`  unknown sender → created contact ${contact.id} (${contact.name})`);
+          let memoId = null;
           try {
-            await addContactMemo(contact.id,
+            memoId = writtenMemoId(await addContactMemo(contact.id,
               `[${AGENT_NAME}] Contact created from an inbound email — ${today}\n` +
               `From: ${meta.from}\nSubject: ${meta.subject || "(no subject)"}\n` +
-              `Not previously in the network; created untagged so the message could be answered. Enrich or retag by hand if they matter.`);
+              `Not previously in the network; created untagged so the message could be answered. Enrich or retag by hand if they matter.`));
           } catch (e) { log(`  warn: creation memo failed: ${e.message}`); }
+          if (memoId) {
+            const name = contact.name || senderEmail.split("@")[0];
+            try {
+              const company = await companyName();
+              await recordArrival(contact.id, {
+                name, kind: "Inbound", sourceMemoIds: [memoId], today,
+                lead: `${name} is a person who wrote to ${company} unprompted`,
+                which: `an email to ${AGENT_NAME}, ${company}'s agent`,
+                history: `On ${today} ${name} emailed ${AGENT_NAME} before ${company} had any record of them`,
+              });
+            } catch (e) { log(`  warn: relationship fact failed: ${e.message}`); }
+          }
         } else {
           log(`  sender missing from this run's contact snapshot but found live → ${contact.id} (no duplicate created)`);
         }
@@ -1919,7 +1946,7 @@ async function main() {
 
       let verdict;
       try {
-        const memoContext = await fetchContactMemos(contact.id);
+        const memoContext = await fetchContactContext(contact.id);
         verdict = await runReplyAgent({ inbound: meta, body, contact, brain, memoContext, agentName: AGENT_NAME });
       } catch (e) {
         await escalate({ inbound: meta, body, contact, reason: `Drafting failed: ${e.message}` });

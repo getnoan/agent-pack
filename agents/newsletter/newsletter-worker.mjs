@@ -4,8 +4,8 @@
  * carrying one audience tag, exactly once each, through Resend. No model in the
  * loop. Two triggers: newsletter.yml (dispatch: dry-run | test | live | cancel)
  * and NEWSLETTER_MODE=poll from poller.yml three times a day, where an asset
- * tagged `Test` is test-sent and one approved by comment or tagged `Send` goes
- * live. The audience is the one non-control tag on the asset a contact carries.
+ * tagged `Test` is test-sent and one approved by publish or comment, or tagged
+ * `Send`, goes live. The audience is the one non-control tag on the asset a contact carries.
  *
  * Constraints:
  * - Live never runs without a test send of the same asset version inside the
@@ -30,7 +30,9 @@
  *   Defaults: NEWSLETTER_MAX_RECIPIENTS 1000, NEWSLETTER_TEST_WINDOW_DAYS 7, NEWSLETTER_APPROVAL_DRIFT_PCT 10,
  *     NEWSLETTER_BATCH_SIZE 100 (max), NEWSLETTER_SEND_SPACING_MS 600
  *   NEWSLETTER_SEND_AT          send window for the Weekly-tagged issue; empty sends at once
- *   NEWSLETTER_IMAGE_BASE       where images must be hosted; empty refuses any image
+ *   NEWSLETTER_PUBLISH_APPROVER anyone: any publish approves, for an install with no webhook; unset: a commander's
+ *   NEWSLETTER_IMAGE_BASE       the newsletter bucket; a picture there carries its size in its name
+ *   NEWSLETTER_NOAN_IMAGE_BASE  the CDN folder of this workspace's image assets; with neither base set, any image is refused
  *   NEWSLETTER_ASSIGNEES, NEWSLETTER_WEEKLY_ASSIGNEES, NEWSLETTER_REPORT_TO (empty: no report)
  *   NEWSLETTER_SUMMARY_OUT, NEWSLETTER_HTML_OUT output paths. DRY_RUN=1: send and write nothing.
  */
@@ -40,16 +42,20 @@ import fs from "node:fs";
 import { pathToFileURL } from "node:url";
 import { noanGet, noanGetAll, noanPost, noanPatch, allTasksOnce, findOpenTaskByExternalId, findTagId, findContactByEmail, postNote, assertNoanKey, parkForHuman } from "../shared/noan.mjs";
 import { buildDetails, appendRun, appendLine, runLine, runUrl } from "./task-run-lines.mjs";
-import { verdictFromComments, approvalBindingsOk } from "../shared/newsletter-approval.mjs";
+import { verdictFromComments, verdictFromPublish, firstVerdict, approvalBindingsOk } from "../shared/newsletter-approval.mjs";
 import { defaultCommanders, normalizeComments } from "../shared/task-comments.mjs";
+import { publishAccess } from "./asset-publish.mjs";
 import { sendEmail, sendBatch, cancelEmail, BATCH_MAX } from "../shared/resend.mjs";
-import { loadLocalState, saveLocalState } from "../shared/state-local.mjs";
+import { loadLocalState, saveLocalState, peekState } from "../shared/state-local.mjs";
 import { renderNewsletterHtml, parseIssue, blocksToText, stripCaptureLines, SLACK_TOKEN } from "../shared/newsletter-email.mjs";
 import { setUsageContext } from "../shared/usage-log.mjs";
-import { dimsFromUrl } from "../shared/newsletter-images.mjs";
+import { dimsFromUrl, exifOf, MAX_FINAL_BYTES, sniffImage } from "../shared/newsletter-images.mjs";
 import { agentName } from "../shared/required-env.mjs";
+import { stopIfSwitchedOff } from "../shared/agent-switch.mjs";
 
 export const STATE_NAME = "newsletter";
+/** The noan-webhooks function writes who published each asset here. */
+export const PUBLISHES_STATE_NAME = "asset-publishes";
 export const ISSUE_TAG = "Newsletter";
 export const UNSUBSCRIBED_TAG = "Unsubscribed";
 /** Asset control tags for the poll trigger. Neither is ever an audience. */
@@ -94,9 +100,31 @@ export function stableId(asset) {
   return m ? m[0].toLowerCase() : String(asset?.id || "");
 }
 
-/** What a Test or Send ran against. A new version needs a new Test. */
+/** What a Test or Send ran against. A new version needs a new Test, unless carryProof moves it. */
 export function versionOf(asset) {
   return asset?.activeVersion?.id || asset?.updatedAt || asset?.id || "";
+}
+
+/** The copy a recipient reads: subject, headline and body. */
+export function copyOf(asset) {
+  const v = asset?.activeVersion || {};
+  return createHash("sha256").update(JSON.stringify([v.title || "", v.description || "", v.text || ""])).digest("hex").slice(0, 32);
+}
+
+/**
+ * Move a proof to the current version when its copy is unchanged, and return
+ * the version it moved from. Publishing an issue with no slug in the NOAN app
+ * saves a new version that only adds the slug.
+ */
+export function carryProof(state, asset) {
+  const tested = state?.tested?.[stableId(asset)];
+  const version = versionOf(asset);
+  if (!tested?.copy || !tested.version || tested.version === version) return null;
+  if (tested.copy !== copyOf(asset)) return null;
+  const from = tested.version;
+  tested.version = version;
+  tested.carriedFrom = from;
+  return from;
 }
 
 /** hmac_sha256(secret, contactId), first 32 hex chars. Pinned across two repos. */
@@ -161,7 +189,7 @@ export function issueFromAsset(hit) {
   if (holes.length) return { error: `the body still has ${holes.length} unfilled placeholder(s): ${holes.join(", ")}; fill them in before sending` };
   // What the heuristics did, for the summary a person reads before it goes live.
   const { promoted, buttons, images, inlineImages } = parseIssue(body, { promote: true });
-  const bad = imageProblems(images, inlineImages, process.env.NEWSLETTER_IMAGE_BASE || "");
+  const bad = imageProblems(images, inlineImages, process.env.NEWSLETTER_IMAGE_BASE || "", process.env.NEWSLETTER_NOAN_IMAGE_BASE || "");
   if (bad.length) return { error: `the body has ${bad.length} image problem(s): ${bad.join("; ")}` };
   const weekly = (hit.tags || []).some(t => lower(t?.name) === lower(WEEKLY_TAG));
   return { asset: hit, id: stableId(hit), version: versionOf(hit), title, description, body, stripped, promoted, buttons, images, dateLabel: dateLabelOf(hit), weekly };
@@ -173,34 +201,55 @@ export function issueFromAsset(hit) {
  *
  *   - it sits inside a sentence (an email cannot lay that out)
  *   - its description is missing, or still the words the upload reply suggested
- *   - it is not in the newsletter bucket, so nothing checked its size, type or
- *     metadata, and its host may be down when the email is opened
- *   - its name carries no size, so Outlook would draw it at its full width
+ *   - it is neither a NOAN image asset nor in the newsletter bucket, so nothing
+ *     checked its size, type or metadata, and its host may be down when the
+ *     email is opened
+ *   - it is in the bucket and its name carries no size, so Outlook would draw
+ *     it at its full width (a NOAN picture's size is read from it at send)
  */
 export const ALT_PLACEHOLDER = /^(|image|picture|photo|screenshot|alt|alt text|describe (the|this) (image|picture)( here)?)$/i;
-export function imageProblems(images = [], inlineImages = [], base = "") {
+export function imageProblems(images = [], inlineImages = [], base = "", noanBase = "") {
   const out = [];
   for (const i of inlineImages) out.push(`the image ${i.url} is inside a sentence; put it on a line of its own`);
   for (const i of images) {
     if (ALT_PLACEHOLDER.test(i.alt.trim())) out.push(`the image ${i.url.split("/").pop()} has no description; write what the picture shows inside the [brackets]`);
-    if (!base) out.push("NEWSLETTER_IMAGE_BASE is not set, so no image can be checked");
-    else if (!i.url.startsWith(base)) out.push(`the image ${i.url} is not hosted for the newsletter`);
+    if (noanBase && i.url.startsWith(noanBase)) continue;
+    if (!base && !noanBase) out.push("NEWSLETTER_IMAGE_BASE is not set, so no image can be checked");
+    else if (!base || !i.url.startsWith(base)) out.push(`the image ${i.url} is not hosted for the newsletter`);
     else if (!dimsFromUrl(i.url)) out.push(`the image ${i.url.split("/").pop()} has no size in its name`);
   }
   return [...new Set(out)];
 }
 
-/** At send time: every image answers 200 with an image type. The host being up now is the least a reader needs. */
-export async function unreachableImages(images = [], fetchImpl = fetch) {
+/**
+ * At send time, each picture's own bytes: it loads (200 with an image type),
+ * and it is fit to put in an email. A picture uploaded to NOAN by hand is
+ * stored exactly as it was sent, so a phone photo arrives full size with the
+ * place it was taken in its EXIF, public to anyone who opens the email. The
+ * Slack upload makes a copy that passes all of these. Each picture that loads
+ * gets its width and height from its bytes, which the renderer draws it at.
+ */
+const EMAIL_IMAGE_MAX_BYTES = MAX_FINAL_BYTES;
+const EMAIL_IMAGE_MAX_WIDTH = 2400;
+export async function checkImagesAtSend(images = [], fetchImpl = fetch) {
   const out = [];
   for (const i of images) {
+    const name = i.url.split("/").pop();
     try {
       const res = await fetchImpl(i.url, { method: "GET", signal: AbortSignal.timeout(15_000) });
       const type = res.headers.get("content-type") || "";
-      if (!res.ok || !/^image\//.test(type)) out.push(`the image ${i.url.split("/").pop()} did not load (${res.status}${type ? `, ${type}` : ""})`);
-      await res.arrayBuffer().catch(() => {});
+      if (!res.ok || !/^image\//.test(type)) { out.push(`the image ${name} did not load (${res.status}${type ? `, ${type}` : ""})`); continue; }
+      const buf = Buffer.from(await res.arrayBuffer().catch(() => new ArrayBuffer(0)));
+      const info = sniffImage(buf);
+      if (info.error) { out.push(`the image ${name} could not be read: ${info.error}`); continue; }
+      Object.assign(i, { width: info.width, height: info.height });
+      if (buf.length > EMAIL_IMAGE_MAX_BYTES) out.push(`the image ${name} is ${(buf.length / 1048576).toFixed(1)} MB; a picture in an email must be under ${EMAIL_IMAGE_MAX_BYTES / 1048576} MB`);
+      else if (info.width > EMAIL_IMAGE_MAX_WIDTH) out.push(`the image ${name} is ${info.width}px wide; a picture in an email must be at most ${EMAIL_IMAGE_MAX_WIDTH}px`);
+      const exif = exifOf(buf);
+      if (exif.gps) out.push(`the image ${name} carries the location it was taken at, which anyone who opens the email could read`);
+      if (exif.orientation !== 1) out.push(`the image ${name} is stored sideways or upside down with a tag to turn it, which some email apps ignore`);
     } catch (e) {
-      out.push(`the image ${i.url.split("/").pop()} did not load (${e.message})`);
+      out.push(`the image ${name} did not load (${e.message})`);
     }
   }
   return out;
@@ -415,7 +464,9 @@ export function pollPlan(asset, state) {
   // "there is an approval record for this version" is not the test - it would
   // arm a send the moment a commander said no. The record must be an approval.
   const approval = state?.approved?.[id];
-  const approved = Boolean(approval && !approval.declined && approval.version === version);
+  // A yes given by publishing lapses once the issue is unpublished.
+  const stillPublished = approval?.via !== "publish" || asset?.publishedVersion?.id === version;
+  const approved = Boolean(approval && !approval.declined && approval.version === version && stillPublished);
   const armed = tags.has(lower(CONTROL_TAGS.send)) || approved;
   if (armed && state?.live?.[id]?.version !== version) actions.push("send");
   return { id, version, actions };
@@ -487,7 +538,7 @@ export function fixFor(reason) {
   if (/^no audience:/.test(r)) return `Add the audience tag to the asset — the tag whose contacts should receive it (Subscriber, say). Exactly one of the asset's non-control tags must be carried by at least one contact.`;
   if (/^ambiguous audience:/.test(r)) return `Remove audience tags until exactly one remains. The worker refuses rather than guessing which segment you meant.`;
   if (/unfilled placeholder/.test(r)) return `Replace the bracketed placeholders the reason names with real values (a Slack token such as <@U...> means the text was lifted from Slack: write the person's name instead), then the next poll picks the asset up. If a placeholder is a booking link, read it from the NOAN fact that records it (a Call Booking Details block, say) rather than pasting from an old email.`;
-  if (/image problem/.test(r)) return `Drop the picture in Slack to ${agentName()} with the words "host this for the newsletter", paste the line she replies with on a line of its own where the picture goes, and write what the picture shows inside the [brackets]. A picture from anywhere else (a Google Drive or share link, the website) is refused, because nothing has checked it will load when the email is opened.`;
+  if (/image problem/.test(r)) return `Insert the picture from the NOAN editor (Insert image) on a line of its own where it goes, with alt text saying what it shows. A phone photo is usually too big and carries where it was taken: drop it in Slack to ${agentName()} with the words "host this for the newsletter" instead, which makes a copy fit for email, and paste the line she replies with. A picture from anywhere else (a Google Drive or share link, the website) is refused, because nothing has checked it will load when the email is opened.`;
   if (/refusing to send an empty issue|has no title/.test(r)) return `Fix the asset itself: it needs a title and a body of at least 40 characters. The subject comes from the title and the preview text from the description.`;
   return `Fix what the reason above names, then the next poll picks the asset up. The control tags stay on it either way — the API cannot remove them.`;
 }
@@ -561,7 +612,7 @@ export function renderSummary({ mode, issue, tag, audience, reportedTotal, swept
   if (issue.stripped?.length) L.push(`**Removed from the body:** ${issue.stripped.map(s => `\`${s.slice(0, 60)}\``).join(", ")} (subject and preview come from the asset's title and description; a Slack capture line is for the workspace, not the reader)`);
   if (issue.promoted?.length) L.push(`**Made into subheadings:** ${issue.promoted.map(s => `\`${s.slice(0, 70)}\``).join(", ")} (write \`## Heading\` to set one explicitly)`);
   if (issue.buttons?.length) L.push(`**Buttons:** ${issue.buttons.map(s => `\`${s}\``).join(", ")}`);
-  if (issue.images?.length) L.push(`**Images:** ${issue.images.map(i => `\`${i.alt.slice(0, 60)}\` (${(dimsFromUrl(i.url) || {}).width || "?"}px)`).join(", ")}`);
+  if (issue.images?.length) L.push(`**Images:** ${issue.images.map(i => `\`${i.alt.slice(0, 60)}\` (${i.width || (dimsFromUrl(i.url) || {}).width || "?"}px)`).join(", ")}`);
   L.push(`**Audience tag:** ${tag}`);
   L.push("");
   L.push(`| | count |`);
@@ -620,6 +671,7 @@ function readConfig() {
     reportTo: process.env.NEWSLETTER_REPORT_TO || "",
     dryRun: process.env.DRY_RUN === "1",
     sendAt: parseSendAt(process.env.NEWSLETTER_SEND_AT || ""),
+    anyPublishApproves: process.env.NEWSLETTER_PUBLISH_APPROVER === "anyone",
   };
 }
 
@@ -683,7 +735,8 @@ function buildMail({ issue, contactId, secret, base }) {
   // Subject from the asset TITLE, display headline from its DESCRIPTION.
   // An asset with no description keeps the title as its
   // headline rather than opening on a blank line.
-  const html = renderNewsletterHtml({ title: subject, headline: preheader || subject, markdown: bodyMd, unsubscribeUrl: link, preheader, dateLabel, promote: true });
+  const imageSizes = Object.fromEntries((issue.images || []).filter(i => i.width && i.height).map(i => [i.url, { width: i.width, height: i.height }]));
+  const html = renderNewsletterHtml({ title: subject, headline: preheader || subject, markdown: bodyMd, unsubscribeUrl: link, preheader, dateLabel, promote: true, imageSizes });
   // The text part from the same parse as the HTML, so it reads as text: no
   // `**`, no `##`, links as "label (url)".
   const text = `${preheader || subject}\n\n${blocksToText(parseIssue(bodyMd, { promote: true }).blocks)}\n\n--\nUnsubscribe: ${link}`;
@@ -771,7 +824,7 @@ async function fileReadyTask(cfg, { assetId, title, tag, count, version, weekly 
   const taskTitle = `[Newsletter] ready to send: ${title}`.slice(0, 200);
   const line = runLine("proofed", runUrl());
   const what = `"${title}" was test-sent to ${cfg.testRecipients.join(", ")} and is ready to go live to "${tag}" (${count} recipients, version ${String(version).slice(0, 8)}).`;
-  const fix = `Read the proof in your inbox. To send it, comment \`approve\` on this task (${weekly && cfg.sendAt ? `this is the weekly issue, so it goes out at the next send window, ${describeWindow(cfg.sendAt)}` : "it goes out on the next poll"}) (or \`send it\` / \`go ahead\`) - commanders only, and the word must START the comment. To stop it, comment \`no\` or \`hold\`. Only comments posted after this proof was sent count, and the first yes or no wins. To ask for a change instead, say what to change without opening on no / hold / stop / wait ("drop the demo offer", or "don't mention pricing"). Applying the \`${CONTROL_TAGS.send}\` tag in NOAN still works too. An edit to the issue voids this: it needs a fresh test.`;
+  const fix = `Read the proof in your inbox. To send it, publish the issue in the NOAN app, or comment \`approve\` on this task (or \`send it\` / \`go ahead\`, and the word must START the comment). ${cfg.anyPublishApproves ? "A publish by anyone counts; a comment counts only from a commander." : "Commanders only."} ${weekly && cfg.sendAt ? `This is the weekly issue, so it goes out at the next send window, ${describeWindow(cfg.sendAt)}.` : "It goes out on the next poll."} To stop it, comment \`no\` or \`hold\`. Only a publish or comment made after this proof was sent counts, and the first yes or no wins. To ask for a change instead, say what to change without opening on no / hold / stop / wait ("drop the demo offer", or "don't mention pricing"). Applying the \`${CONTROL_TAGS.send}\` tag in NOAN still works too. An edit to the issue voids this: it needs a fresh test.`;
   // The weekly issue is reviewed by whoever the weekly drafter answers to;
   // a one-off stays with the newsletter's usual owners.
   const pick = weekly && process.env.NEWSLETTER_WEEKLY_ASSIGNEES ? process.env.NEWSLETTER_WEEKLY_ASSIGNEES : process.env.NEWSLETTER_ASSIGNEES;
@@ -881,17 +934,26 @@ async function runTest(cfg, state, issue, tag, sweep, { via }) {
   // test that never reached anyone.
   if (!sent.length) throw new Error(`test send failed for every recipient (${failed.map(f => `${f.email}: ${f.error}`).join("; ")})`);
 
+  const keyCanPublish = cfg.anyPublishApproves
+    ? await publishAccess({ get: noanGet, post: noanPost }).catch(e => ({ result: "unknown", why: e.message }))
+    : null;
+  if (keyCanPublish && keyCanPublish.result !== "no") log(`  proof: publishing will not approve this issue: the agent's key ${keyCanPublish.result === "yes" ? "can publish assets" : `could not be checked (${keyCanPublish.why})`}`);
+
   state.tested = state.tested || {};
   state.tested[issue.id] = {
     at: new Date().toISOString(),
     to: sent.map(x => x.email),
     version: issue.version,
+    copy: copyOf(issue.asset),
     resendIds: sent.map(x => x.resendId),
     via,
     // What an approval on this test is an approval FOR. Recorded here rather
     // than parsed back out of the task's text.
     tag,
     count: audience.recipients.length,
+    // A publish set before the proof went out is not a yes to it.
+    ...(issue.asset?.schedule?.publishAt ? { publishSetFor: issue.asset.schedule.publishAt } : {}),
+    ...(keyCanPublish ? { keyCanPublish: keyCanPublish.result } : {}),
   };
   saveLocalState(STATE_NAME, state);
 
@@ -902,7 +964,7 @@ async function runTest(cfg, state, issue, tag, sweep, { via }) {
     + (failed.length ? ` FAILED for ${failed.map(f => `${f.email} (${f.error})`).join("; ")}.` : "")
     + ` Each copy carries that recipient's own unsubscribe link. Live sends of this version are open for ${cfg.testWindowDays} days.`
     + (taskId
-      ? ` To send it, comment \`approve\` on the NOAN task (commanders only, the word must start the comment), or apply the ${CONTROL_TAGS.send} tag.`
+      ? ` To send it, publish the issue in the NOAN app or comment \`approve\` on the NOAN task (commanders only, the word must start the comment), or apply the ${CONTROL_TAGS.send} tag.`
       : ` The board task could not be filed this run, so apply the ${CONTROL_TAGS.send} tag in NOAN to send it.`);
   return { summary, html: preview.html };
 }
@@ -1114,6 +1176,11 @@ async function runCancel(cfg) {
 
 /* ---------------- dispatch (the button) ---------------- */
 
+function logCarry(asset, from) {
+  if (from) log(`  proof: "${decodeEntities(asset.activeVersion?.title || stableId(asset))}" v${String(versionOf(asset)).slice(0, 8)} has the same copy as the proofed v${String(from).slice(0, 8)}, so the proof carries over`);
+  return Boolean(from);
+}
+
 async function dispatch(cfg) {
   if (cfg.mode === "cancel") return runCancel(cfg);
   const needle = process.env.NEWSLETTER_ASSET || "";
@@ -1128,13 +1195,14 @@ async function dispatch(cfg) {
 
   const issue = resolveIssue(await fetchNewsletterAssets(), needle);
   if (issue.error) throw new Error(issue.error);
-  const dead = await unreachableImages(issue.images);
+  const dead = await checkImagesAtSend(issue.images);
   if (dead.length) throw new Error(`the body has ${dead.length} image problem(s): ${dead.join("; ")}`);
   log(`  issue: "${issue.title}" (${issue.id} v${String(issue.version).slice(0, 8)}, ${issue.body.length} chars)`);
 
   const sweep = await unionSweepContacts();
   log(`  swept ${sweep.contacts.length}${sweep.reportedTotal ? `/${sweep.reportedTotal}` : ""} contacts`);
   const state = loadLocalState(STATE_NAME, "sent");
+  if (logCarry(issue.asset, carryProof(state, issue.asset)) && cfg.mode !== "dry-run" && !cfg.dryRun) saveLocalState(STATE_NAME, state);
 
   if (cfg.mode === "dry-run") {
     const audience = audienceFor(cfg, sweep, tag);
@@ -1193,17 +1261,33 @@ function answeredBeforeProof(answer, tested) {
 }
 
 /**
- * Read commanders' verdicts off the issues' own tasks and record them.
+ * Who published each asset, from the webhook's row, and members' emails by
+ * identity id. Never throws: anything unreadable means no publish counts.
+ */
+async function readPublishers() {
+  const row = peekState(PUBLISHES_STATE_NAME);
+  if (!row?.byAsset) log(`  approvals: no "${PUBLISHES_STATE_NAME}" row, so no publish can count as approval`);
+  let members = [];
+  try { members = await noanGetAll("/members?per_page=100"); }
+  catch (e) { log(`  warn: could not read members, so no publish can count as approval: ${e.message}`); }
+  const emails = Object.fromEntries(members.map(m => [m.id, m.email]));
+  return { events: row?.byAsset || {}, emailOf: id => emails[id] || "" };
+}
+
+/**
+ * Read commanders' verdicts off the issues' own tasks and publishes, and
+ * record them.
  *
  * Writes state; returns what it found so the run can say so. Never throws: a
  * board that is unreachable means no approval was SEEN, which is the safe
- * direction - the issue simply does not send this poll.
+ * direction - the issue simply does not send this poll. A publish waits for
+ * the board too, because a no on the task can beat it.
  */
 async function collectApprovals(cfg, assets, state) {
   const waiting = awaitingApproval(assets, state);
   if (!waiting.length) return [];
   const commanders = defaultCommanders();
-  if (!commanders.size) {
+  if (!commanders.size && !cfg.anyPublishApproves) {
     log("  approvals: COMMANDERS is empty, so nobody can approve — set it in config.defaults.env");
     return [];
   }
@@ -1211,25 +1295,35 @@ async function collectApprovals(cfg, assets, state) {
   try { tasks = await allTasksOnce(); }
   catch (e) { log(`  warn: could not read the board for approvals: ${e.message}`); return []; }
 
+  const publishers = !cfg.anyPublishApproves && waiting.some(a => a.publishedVersion) ? await readPublishers() : null;
+
   const found = [];
   for (const a of waiting) {
     const id = stableId(a);
     const version = versionOf(a);
+    const title = decodeEntities(a.activeVersion?.title || id);
     const task = tasks.find(t => t.externalId === refusalTaskExternalId(id));
-    if (!task) continue;
-    // normalizeComments resolves the creator and marks the agent's own, so its
-    // summaries on its own task can never read as a human saying yes.
-    const comments = normalizeComments(task, { commanders });
     const tested = state.tested?.[id] || {};
-    // Only comments made after THIS proof was sent count: the task outlives
+    // Only verdicts given after THIS proof was sent count: the task outlives
     // versions, and a verdict on an earlier one is not a verdict on this one.
     // No recorded test time means no verdict, never "every comment counts".
-    if (!tested.at) { log(`  approvals: no test time recorded for ${id}, so no comment can be matched to its proof`); continue; }
-    const verdict = verdictFromComments(comments, commanders, { since: tested.at });
-    const earlier = verdictFromComments(comments, commanders);
-    if (earlier && earlier.commentId !== verdict?.commentId && Date.parse(earlier.at) < Date.parse(tested.at)) {
-      log(`  approvals: ignored ${earlier.verdict} by ${earlier.by} at ${earlier.at}: posted before this proof was sent (${tested.at})`);
+    if (!tested.at) { log(`  approvals: no test time recorded for ${id}, so no verdict can be matched to its proof`); continue; }
+    let fromComments = null;
+    if (task) {
+      // normalizeComments resolves the creator and marks the agent's own, so its
+      // summaries on its own task can never read as a human saying yes.
+      const comments = normalizeComments(task, { commanders });
+      fromComments = verdictFromComments(comments, commanders, { since: tested.at });
+      const earlier = verdictFromComments(comments, commanders);
+      if (earlier && earlier.commentId !== fromComments?.commentId && Date.parse(earlier.at) < Date.parse(tested.at)) {
+        log(`  approvals: ignored ${earlier.verdict} by ${earlier.by} at ${earlier.at}: posted before this proof was sent (${tested.at})`);
+      }
     }
+    const fromPublish = cfg.anyPublishApproves
+      ? verdictFromPublish(a, tested, { anyone: true })
+      : publishers ? verdictFromPublish(a, tested, { events: publishers.events[id], emailOf: publishers.emailOf, commanders }) : null;
+    if (fromPublish && !fromPublish.verdict) log(`  approvals: publishing "${title}" did not approve it: ${fromPublish.reason}`);
+    const verdict = firstVerdict(fromComments, fromPublish);
     if (!verdict) continue;
     state.approved = state.approved || {};
     state.approved[id] = {
@@ -1238,14 +1332,13 @@ async function collectApprovals(cfg, assets, state) {
       tag: tested.tag || null,
       count: tested.count ?? null,
       by: verdict.by,
-      via: "comment",
-      taskId: task.id,
-      commentId: verdict.commentId,
-      commentAt: verdict.at,
+      via: verdict.via || "comment",
+      taskId: task?.id || null,
+      ...(verdict.via === "publish" ? { publishedAt: verdict.at } : { commentId: verdict.commentId, commentAt: verdict.at }),
       ...(verdict.verdict === "decline" ? { declined: true } : {}),
     };
-    found.push({ id, verdict: verdict.verdict, by: verdict.by, title: decodeEntities(a.activeVersion?.title || id) });
-    log(`  approvals: ${verdict.verdict} by ${verdict.by} on "${found.at(-1).title}"`);
+    found.push({ id, verdict: verdict.verdict, by: verdict.by, title });
+    log(`  approvals: ${verdict.verdict} by ${verdict.by}${verdict.via === "publish" ? " (published)" : ""} on "${title}"`);
   }
   if (found.length && !cfg.dryRun) saveLocalState(STATE_NAME, state);
   if (found.length && cfg.dryRun) log("  DRY_RUN: approvals read but not recorded");
@@ -1257,6 +1350,8 @@ async function poll(cfg) {
   requireSendEnv(cfg, "poll");
   const assets = await fetchNewsletterAssets();
   const state = loadLocalState(STATE_NAME, "sent");
+  const carried = assets.filter(a => logCarry(a, carryProof(state, a)));
+  if (carried.length && !cfg.dryRun) saveLocalState(STATE_NAME, state);
   await collectApprovals(cfg, assets, state);
   const all = assets.map(a => ({ asset: a, ...pollPlan(a, state) })).filter(p => p.actions.length);
   const settled = new Set(all.filter(p => decidedBeforeSweep(p, state, { testWindowDays: cfg.testWindowDays })));
@@ -1299,7 +1394,7 @@ async function poll(cfg) {
     };
 
     if (issue.error) { await refuse(issue.error); continue; }
-    const dead = await unreachableImages(issue.images);
+    const dead = await checkImagesAtSend(issue.images);
     if (dead.length) { await refuse(`the body has ${dead.length} image problem(s): ${dead.join("; ")}`); continue; }
     const aud = audienceFromAsset(p.asset, counts);
     if (aud.error) { await refuse(aud.error); continue; }
@@ -1312,7 +1407,7 @@ async function poll(cfg) {
       // did not make.
       if (!cfg.dryRun) await report(cfg, `[newsletter] test sent: ${title}`, r.summary + (both
         ? `\n\nThis asset also carries the ${CONTROL_TAGS.send} tag. The live send to "${aud.tag}" runs on the NEXT poll, after this test has been read. Remove the ${CONTROL_TAGS.send} tag before then to stop it.`
-        : `\n\nTo send it live to "${aud.tag}", add the ${CONTROL_TAGS.send} tag to the asset.`));
+        : `\n\nTo send it live to "${aud.tag}", publish it in the NOAN app${cfg.anyPublishApproves ? "" : " (commanders only)"}, or add the ${CONTROL_TAGS.send} tag to the asset.`));
       continue;   // never test and go live in the same poll
     }
     if (p.actions.includes("send")) {
@@ -1333,6 +1428,7 @@ async function poll(cfg) {
 async function preview(needle, outPath) {
   const issue = resolveIssue(await fetchNewsletterAssets(), needle);
   if (issue.error) throw new Error(issue.error);
+  await checkImagesAtSend(issue.images);
   const mail = buildMail({ issue, contactId: null, secret: "preview-secret-not-sent", base: process.env.NEWSLETTER_UNSUB_BASE || "" });
   const out = outPath || process.env.NEWSLETTER_HTML_OUT || "newsletter-preview.html";
   fs.writeFileSync(out, mail.html);
@@ -1344,6 +1440,7 @@ async function preview(needle, outPath) {
 }
 
 export async function main() {
+  await stopIfSwitchedOff(import.meta.url);
   assertNoanKey();
   setUsageContext({ agent: "newsletter" });
   const at = process.argv.indexOf("--preview");

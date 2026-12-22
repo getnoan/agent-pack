@@ -2286,7 +2286,7 @@ def main():
         processed = set(state.get("processed", []))
         page, marked, backlog = 1, [], []
         while True:
-            url = f"{cfg['noan_base']}/tasks?page={page}&per_page=100"
+            url = f"{cfg['noan_base']}/tasks?completed=false&page={page}&per_page=100"
             st, data = http("GET", url, noan_headers(cfg))
             if st != 200 or not data:
                 break
