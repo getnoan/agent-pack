@@ -24,7 +24,9 @@
  *   5. Build the run's recommendation manifest (buildManifest): a stable id per finding,
  *      its target block, the exact drafted content, and the id of the fact it was reasoned
  *      against. The report's ids are rendered FROM the manifest, so the two cannot drift.
- *   6. Render the report deterministically (renderReport), post a NOAN note, create a
+ *   6. Comment each finding about a current fact on its block (fact-alignment-comments.mjs),
+ *      skipping one already open there, and read back what became of earlier comments.
+ *   7. Render the report deterministically (renderReport), post a NOAN note, create a
  *      self-assigned review task tagged "fact review" (best-effort tagging), close out
  *      consumed [Fact Candidate] tasks, email the report recipients, and persist state
  *      (including the manifest, pruned to the retention window).
@@ -39,11 +41,12 @@
  *                                     alongside the running identity when that is a PERSON.
  *                                     Under an agent key it is the whole list; if it is
  *                                     empty too, the owner resolves like a park (ENG lane)
+ *   FACT_ALIGNMENT_BLOCK_COMMENTS    "0" stops commenting findings on their blocks
  *   DRY_RUN=1                log the computed report, write/send nothing
  */
 
 import { pathToFileURL } from "node:url";
-import { noanGet, noanGetAll, noanPost, noanPatch, noanPut, findTagId, keyIdentity, assignResolvedOwner, assertNoanKey, postNote, NOTE_CONTENT_CAP } from "../shared/noan.mjs";
+import { noanGet, noanGetAll, noanPost, noanPatch, findTagId, keyIdentity, handToHuman, assertNoanKey, postNote, NOTE_CONTENT_CAP } from "../shared/noan.mjs";
 import { assertModelKey } from "../shared/anthropic.mjs";
 import { respondLine } from "../shared/respond-by.mjs";
 import { sendReportEmail } from "../shared/resend.mjs";
@@ -54,6 +57,9 @@ import { isRetiredStack, isRetiredBlock } from "./retired-stack.mjs";
 import { factSizeFindings } from "./fact-size-check.mjs";
 import { registrySlugs } from "../shared/capability-targets.mjs";
 import { fieldsBoundBlocks, flagFieldsDrafts } from "./space-fields.mjs";
+import { stopIfSwitchedOff } from "../shared/agent-switch.mjs";
+import { mentionsFor } from "./block-comments.mjs";
+import { planFindingComments, postFindingComments, readCommentOutcomes, ledgerRows } from "./fact-alignment-comments.mjs";
 
 const CONFIG_SLUG = process.env.FACT_ALIGNMENT_CONFIG_BLOCK_SLUG;
 const PLAYBOOK_SLUG = process.env.FACT_ALIGNMENT_PLAYBOOK_BLOCK_SLUG;
@@ -67,10 +73,11 @@ const DUE_WEEKDAY = 1; // Monday (JS Date#getUTCDay(): 0=Sun..6=Sat) — this au
 // up by the id the report gave it. Each manifest is roughly the size of the drafted content in
 // its report (~10KB), so a couple of months of them is well under a megabyte.
 const MANIFEST_RETENTION_DAYS = parseInt(process.env.FACT_ALIGNMENT_MANIFEST_RETENTION_DAYS || "60", 10);
+const BLOCK_COMMENTS = process.env.FACT_ALIGNMENT_BLOCK_COMMENTS !== "0";
 
 // Who reviews the weekly report. The worker adds the key's owner (GET /me) only when that is a
 // PERSON; under a key owned by the workspace's agent identity (role bot) it does not, and the
-// review goes to these ids alone (no one listed: resolved like a park, see assignResolvedOwner).
+// review goes to these ids alone (no one listed: resolved like a park, see handToHuman).
 // So an install running on an agent key should set this. No API resolves an identity from an email address, so these are raw ids (from GET /me
 // with that person's key).
 const EXTRA_REVIEW_ASSIGNEES = (process.env.FACT_ALIGNMENT_REVIEW_ASSIGNEES || "")
@@ -402,6 +409,7 @@ export function partitionGaps(inScopeBlocks, factsByBlock, deliberatelyEmptySlug
 /* ---------------- main ---------------- */
 
 async function main() {
+  await stopIfSwitchedOff(import.meta.url);
   requireEnv();
   const now = new Date();
   const nowIso = now.toISOString();
@@ -505,7 +513,21 @@ async function main() {
   const applicableCount = manifest.entries.filter(e => e.applicable).length;
   log(`  manifest ${manifest.windowKey}: ${manifest.entries.length} recommendation(s), ${applicableCount} with a concrete block + drafted content`);
 
-  const reportOpts = { windowLabel, result, manifest, site, missingFactReviewTag, malformedCaptures, unresolvedDismissals, factSizes, deliberatelyEmptyCount: skippedEmpty.length, emptyDefaultCount: emptyDefaults.length, emptyRecipients: false };
+  // Comments go up before the report renders, so the report can say which findings have one.
+  let blockComments = null;
+  let commentLedger = Array.isArray(prior.blockComments) ? prior.blockComments : [];
+  if (BLOCK_COMMENTS) {
+    const outcomes = await readCommentOutcomes(commentLedger, { now, log });
+    const mentions = await mentionsFor(reviewAssignees(identityId, EXTRA_REVIEW_ASSIGNEES))
+      .catch(e => { log(`  warn: could not read members, comments go out without a mention: ${e.message}`); return []; });
+    const plan = planFindingComments({ manifest, result, factIdOf: slug => factsByBlock.get(slug)?.id ?? null, windowLabel, mentions });
+    const posted = await postFindingComments(plan, { selfId: me.id, dryRun: DRY_RUN, log });
+    blockComments = { ...posted, outcomes, dryRun: DRY_RUN };
+    commentLedger = [...outcomes.keep, ...ledgerRows(posted.posted, nowIso)];
+    log(`  block comments: ${posted.posted.length} ${DRY_RUN ? "to post" : "posted"}, ${posted.skipped.length} already open, ${posted.failed.length} failed; earlier ones ${JSON.stringify(outcomes.counts)}`);
+  }
+
+  const reportOpts = { windowLabel, result, manifest, site, missingFactReviewTag, malformedCaptures, unresolvedDismissals, factSizes, deliberatelyEmptyCount: skippedEmpty.length, emptyDefaultCount: emptyDefaults.length, emptyRecipients: false, blockComments };
   // The email carries the report in full. The note is the same report with its quoted bodies
   // clipped to whatever fits the note character cap — see renderReportForNote. Both are
   // rendered here so the dry-run shows exactly what each channel would receive.
@@ -525,6 +547,7 @@ async function main() {
     const emails = await fetchGrowthTeamEmails().catch(e => { log(`  warn: recipient lookup failed: ${e.message}`); return []; });
     log(`  dry-run: would email the report recipients (${emails.length} recipient(s)): ${emails.join(", ") || "(none found)"}`);
     log(`  dry-run: would create a review task, self-assigned, tagged "fact review" (found: ${!missingFactReviewTag})`);
+    for (const p of blockComments?.posted || []) log(`  dry-run: would comment ${p.findingId} on ${p.blockSlug}:\n${p.content}`);
     log(`  dry-run: would close out ${genericCandidateTasks.length + markStackTasks.length + markEmptyTasks.length} consumed [Fact Candidate] task(s)`);
     return;
   }
@@ -545,11 +568,11 @@ async function main() {
   });
   const reviewTaskId = created?.task?.id || created?.id;
   if (reviewTaskId) {
-    let assigneeIds = reviewAssignees(identityId, EXTRA_REVIEW_ASSIGNEES);
-    if (assigneeIds.length) await noanPut(`/tasks/${reviewTaskId}/assignees`, { assigneeIds });
-    else assigneeIds = (await assignResolvedOwner(reviewTaskId, { agent: "fact_alignment", log })).assigned;
-    if (factReviewTagId) await noanPut(`/tasks/${reviewTaskId}/tags`, { tagIds: [factReviewTagId] });
-    log(`  created review task ${reviewTaskId}, assigned to ${assigneeIds.length} identity/identities${factReviewTagId ? ", tagged fact review" : " (fact review tag missing — left untagged)"}`);
+    const handed = await handToHuman(created?.task || reviewTaskId, {
+      agent: "fact_alignment", assignees: reviewAssignees(identityId, EXTRA_REVIEW_ASSIGNEES),
+      extraTags: factReviewTagId ? ["fact review"] : [], log,
+    });
+    log(`  created review task ${reviewTaskId} in Needs Human, assigned to ${handed.assigned.length} identity/identities${factReviewTagId ? ", tagged fact review" : " (fact review tag missing — left untagged)"}`);
   } else {
     log("  warn: review task creation returned no id — could not self-assign or tag it");
   }
@@ -595,6 +618,7 @@ async function main() {
     deliberatelyEmptyBlockSlugs: updatedDeliberatelyEmptyBlockSlugs,
     dismissedFindings,
     manifests,
+    blockComments: commentLedger,
   });
   log(`  saved state (${Object.keys(manifests).length} manifest(s) retained)`);
 

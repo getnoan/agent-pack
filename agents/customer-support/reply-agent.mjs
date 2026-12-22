@@ -7,11 +7,12 @@
  * confident "reply" as an escalation — the safe default direction.
  */
 
-import { noanGet, noanGetAll, companyName } from "../shared/noan.mjs";
+import { noanGet, companyName } from "../shared/noan.mjs";
 import { agentName as defaultAgentName, linkRule } from "../shared/required-env.mjs";
 
 import { postMessages } from "../shared/anthropic.mjs";
-import { factsForModel, modelCap } from "./capabilities.mjs";
+import { modelCap } from "./capabilities.mjs";
+import { customerSafeReader } from "./customer-safe-reads.mjs";
 
 const MODEL = process.env.REPLY_DRAFT_MODEL || "claude-opus-5";
 // Claude Opus 5: thinking is on by default. Keep it explicit
@@ -69,19 +70,17 @@ const TOOLS = [
   },
 ];
 
-async function execTool(name, input) {
+async function execTool(name, input, reader) {
   switch (name) {
     case "list_blocks": {
-      const q = input.title ? `?title=${encodeURIComponent(input.title)}&per_page=100` : `?per_page=100`;
-      const items = await noanGetAll(`/blocks${q}`);
-      return items.map(b => ({ slug: b.slug, title: b.title, stack: b.stack?.slug }));
+      return reader.listBlocks(input.title);
     }
     case "get_facts": {
       // Cap each fact individually. A flat slice on the combined result silently
       // drops whole blocks behind one long fact.
       const out = {};
       for (const s of input.block_slugs || []) {
-        const res = await factsForModel(s);
+        const res = await reader.facts(s);
         out[s] = (res.items || []).map(f =>
           f.content.length > modelCap(s, 9000) ? f.content.slice(0, modelCap(s, 9000)) + "\n[...fact truncated]" : f.content);
       }
@@ -139,6 +138,7 @@ function buildUserPrompt(inbound, body, contact, memoContext, agentName) {
 
 /** Returns { action:"reply", html, text, confidence, grounded_on } or { action:"escalate", reason }. */
 export async function runReplyAgent({ inbound, body, contact, brain, memoContext = null, agentName = defaultAgentName() }) {
+  const reader = customerSafeReader([brain]);
   const system = buildSystemPrompt(brain, agentName, await companyName());
   const messages = [{ role: "user", content: buildUserPrompt(inbound, body, contact, memoContext, agentName) }];
 
@@ -170,7 +170,7 @@ export async function runReplyAgent({ inbound, body, contact, brain, memoContext
     for (const tu of toolUses) {
       if (tu.name === "submit_reply") continue;
       let out;
-      try { out = await execTool(tu.name, tu.input || {}); }
+      try { out = await execTool(tu.name, tu.input || {}, reader); }
       catch (e) { out = { error: e.message }; }
       results.push({ type: "tool_result", tool_use_id: tu.id, content: JSON.stringify(out).slice(0, resultLimit(tu.name)) });
     }

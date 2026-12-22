@@ -77,6 +77,13 @@ def agent_ids(cfg):
 verity_ids = agent_ids  # historical name
 
 
+def fleet_ids(cfg):
+    """Every identity the fleet runs as, for telling an agent from a person:
+    FLEET_IDENTITY_IDS, the VERITY_* ids and this run's own. Twin of fleetIdentityIds."""
+    listed = _id_list(",".join(str(cfg.get(k) or "") for k in ("FLEET_IDENTITY_IDS", "VERITY_IDENTITY_IDS", "VERITY_IDENTITY_ID")))
+    return list(dict.fromkeys(listed + agent_ids(cfg)))
+
+
 def human_identities(cfg):
     """HUMAN_IDENTITIES="a@x=id,b@y=id" -> {email: id}, lowercased keys."""
     m = {}
@@ -98,7 +105,7 @@ def human_identity_for(email, cfg):
     if not e:
         return None
     ident = human_identities(cfg).get(e)
-    if ident and ident in verity_ids(cfg):
+    if ident and ident in fleet_ids(cfg):
         return None
     return ident
 
@@ -106,7 +113,7 @@ def human_identity_for(email, cfg):
 def resolve_park_assignees(lane=None, agent=None, requester_email=None, assignees=None, cfg=None):
     """-> {"ids": [...], "source": "..."}. Pure: no HTTP, no side effects."""
     cfg = load_fleet_config() if cfg is None else cfg
-    self_ids = set(verity_ids(cfg))
+    self_ids = set(fleet_ids(cfg))
 
     # An explicit list wins — but never lets the agent through as "the human".
     # Parking a task to the agent that just gave up on it is not a hand-back.

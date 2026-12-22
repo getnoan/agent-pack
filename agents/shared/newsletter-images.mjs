@@ -60,6 +60,52 @@ export function sniffImage(buf) {
   return { error: "that is not a PNG, JPG or GIF" };
 }
 
+/**
+ * What a picture's EXIF block says that matters once it is public: whether it
+ * holds a GPS position, and its rotation tag (1 is upright). JPEG keeps EXIF in
+ * an APP1 segment, PNG in an eXIf chunk. { gps: false, orientation: 1 } when
+ * there is none or it cannot be read.
+ */
+export function exifOf(buf) {
+  const b = Buffer.from(buf || []);
+  const none = { gps: false, orientation: 1 };
+  let tiff = -1, end = b.length;
+  if (b[0] === 0xff && b[1] === 0xd8) {
+    let i = 2;
+    while (i + 4 < b.length && b[i] === 0xff) {
+      const m = b[i + 1], len = b.readUInt16BE(i + 2);
+      if (m === 0xda) break;
+      if (m === 0xe1 && b.toString("ascii", i + 4, i + 10) === "Exif\0\0") { tiff = i + 10; end = i + 2 + len; break; }
+      i += 2 + len;
+    }
+  } else if (b.length > 8 && b.readUInt32BE(0) === 0x89504e47) {
+    let i = 8;
+    while (i + 8 <= b.length) {
+      const len = b.readUInt32BE(i), type = b.toString("ascii", i + 4, i + 8);
+      if (type === "eXIf") { tiff = i + 8; end = i + 8 + len; break; }
+      if (type === "IDAT" || type === "IEND") break;
+      i += 12 + len;
+    }
+  }
+  if (tiff < 0 || tiff + 8 > end || end > b.length) return none;
+  const le = b.toString("ascii", tiff, tiff + 2) === "II";
+  const u16 = o => (le ? b.readUInt16LE(o) : b.readUInt16BE(o));
+  const u32 = o => (le ? b.readUInt32LE(o) : b.readUInt32BE(o));
+  const entries = at => {
+    const o = tiff + at;
+    if (at < 8 || o + 2 > end) return [];
+    const n = Math.min(u16(o), Math.floor((end - o - 2) / 12));
+    return Array.from({ length: n }, (_, k) => o + 2 + k * 12);
+  };
+  const out = { ...none };
+  for (const e of entries(u32(tiff + 4))) {
+    const tag = u16(e);
+    if (tag === 0x0112) out.orientation = u16(e + 8) || 1;
+    if (tag === 0x8825) out.gps = entries(u32(e + 8)).length > 0;
+  }
+  return out;
+}
+
 /** `nl/<hash>-1200x630.jpg` -> { width: 1200, height: 630 }, or null for a name without a size. */
 export function dimsFromUrl(url) {
   const m = /-(\d{1,5})x(\d{1,5})\.(?:png|jpe?g|gif)(?:[?#].*)?$/i.exec(String(url || ""));
@@ -116,18 +162,22 @@ export function imageHost({ url, key, fetchImpl = fetch, bucket = BUCKET, stagin
     return Buffer.from(await img.arrayBuffer());
   }
 
-  async function host(input) {
+  function source(input) {
     const src = Buffer.from(input || []);
     if (src.length > MAX_SOURCE_BYTES) throw new Error(`it is ${(src.length / 1048576).toFixed(1)} MB, and pictures over 10 MB are not taken. Export a smaller copy and send it again`);
     const info = sniffImage(src);
     if (info.error) throw new Error(info.error);
-    const hash = createHash("sha256").update(src).digest("hex").slice(0, 16);
-    const already = await existing(hash);
-    if (already) {
-      const d = dimsFromUrl(already);
-      return { url: pub + already, width: d?.width, height: d?.height, bytes: null, mime: info.mime, reused: true };
-    }
+    return { src, info, hash: createHash("sha256").update(src).digest("hex").slice(0, 16) };
+  }
 
+  /** The picture made ready to send: resized, upright, metadata gone, under the size cap. Stores nothing. */
+  async function prepare(input) {
+    const { src, info, hash } = source(input);
+    const { out, final } = await shrink(src, info, hash);
+    return { bytes: out, width: final.width, height: final.height, mime: final.mime, ext: final.ext, hash };
+  }
+
+  async function shrink(src, info, hash) {
     let out = src, final = info;
     if (info.kind === "gif") {
       if (src.length > maxFinalBytes) throw new Error(`the GIF is ${(src.length / 1048576).toFixed(1)} MB; an animated picture here must be under ${maxLabel}. Make it shorter or smaller and send it again`);
@@ -153,10 +203,21 @@ export function imageHost({ url, key, fetchImpl = fetch, bucket = BUCKET, stagin
       if (final.error) throw new Error("storage returned something that is not a picture");
       if (out.length > maxFinalBytes) throw new Error(`even at ${final.width}px wide it is ${(out.length / 1048576).toFixed(1)} MB; ${what} must be under ${maxLabel}. Send it as a JPG instead of a PNG`);
     }
+    return { out, final };
+  }
+
+  async function host(input) {
+    const { src, info, hash } = source(input);
+    const already = await existing(hash);
+    if (already) {
+      const d = dimsFromUrl(already);
+      return { url: pub + already, width: d?.width, height: d?.height, bytes: null, mime: info.mime, reused: true };
+    }
+    const { out, final } = await shrink(src, info, hash);
     const path = `${prefix}/${hash}-${final.width}x${final.height}.${final.ext}`;
     await put(bucket, path, out, final.mime, { "cache-control": CACHE });
     return { url: pub + path, width: final.width, height: final.height, bytes: out.length, mime: final.mime, reused: false };
   }
 
-  return { host, base: pub };
+  return { host, prepare, base: pub };
 }

@@ -43,6 +43,7 @@ import { assertModelKey } from "../shared/anthropic.mjs";
 import { sendReportEmail } from "../shared/resend.mjs";
 import { renderReportEmailHtml } from "../shared/markdown-email.mjs";
 import { findMarketResearchStack, planResearch, draftBlocks, renderReport, condenseBlock, factSources, factWriteBody, FACT_CONTENT_MAX } from "./market-research-refresh-agent.mjs";
+import { stopIfSwitchedOff } from "../shared/agent-switch.mjs";
 
 const CONFIG_SLUG = process.env.MARKET_RESEARCH_CONFIG_BLOCK_SLUG;
 const PLAYBOOK_SLUG = process.env.MARKET_RESEARCH_PLAYBOOK_BLOCK_SLUG;
@@ -284,6 +285,7 @@ async function fetchGrowthTeamEmails() {
 /* ---------------- main ---------------- */
 
 async function main() {
+  await stopIfSwitchedOff(import.meta.url);
   // Cadence gate FIRST — before any API call, per the source skill's explicit instruction.
   const now = new Date();
   if (!FORCE_RUN && !inFirstMondayWindow(now)) {

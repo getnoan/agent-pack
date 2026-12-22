@@ -132,6 +132,7 @@ export async function interpretReply({ body, offeredSlots, timeZone, senderEmail
             },
           },
           prospect_timezone: { type: "string", description: "IANA timezone (e.g. America/New_York) when their timezone is stated or clearly inferable from the message. Omit if unknown." },
+          timezone_quote: { type: "string", description: "When the person states where they are or their time zone in their own words (\"I'm in Boston\", \"2pm ET works\"), those words copied exactly from their message. Omit when the timezone was only inferred from headers, a signature or the email domain." },
           reason: { type: "string", description: "One sentence for new_times/decline/unclear — what they asked for." },
         },
         required: ["decision"],

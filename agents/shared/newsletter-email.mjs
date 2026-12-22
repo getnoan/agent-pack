@@ -384,14 +384,15 @@ function buttonHtml({ label, url }) {
 
 /*
  * A picture: full column width at most, never wider than it really is. Width
- * and height come from the stored name (`-1200x630.jpg`, newsletter-images.mjs)
+ * and height come from the send's own read of the picture (`sizes`, from
+ * newsletter-worker.mjs checkImagesAtSend), else the stored name (`-1200x630.jpg`, newsletter-images.mjs),
  * because Outlook lays out an <img> by its attributes and ignores CSS max-width;
  * the inline style makes every other client scale it down on a phone. The alt
  * text is styled so a client that blocks images shows a readable line instead
  * of a broken-image box.
  */
-function imageHtml({ alt, url }) {
-  const d = dimsFromUrl(url);
+function imageHtml({ alt, url }, sizes = {}) {
+  const d = sizes[url] || dimsFromUrl(url);
   const w = d ? Math.min(600, d.width) : 600;
   const h = d ? Math.round((w * d.height) / d.width) : null;
   return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr><td style="padding:6px 0 26px;">`
@@ -426,7 +427,7 @@ function mastheadHtml({ banner }) {
 
 const HR_HTML = `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr><td style="padding:14px 0 30px;"><div style="height:1px;line-height:1px;font-size:1px;background:${NL.rim};">&nbsp;</div></td></tr></table>`;
 
-export function blocksToHtml(blocks) {
+export function blocksToHtml(blocks, { sizes = {} } = {}) {
   const out = [];
   blocks.forEach((b, idx) => {
     switch (b.type) {
@@ -441,7 +442,7 @@ export function blocksToHtml(blocks) {
       case "quote": out.push(`<blockquote style="${S.quote}">${joinLines(b.lines, inlineHtml, "<br>")}</blockquote>`); break;
       case "hr": out.push(HR_HTML); break;
       case "button": out.push(buttonHtml(b)); break;
-      case "image": out.push(imageHtml(b)); break;
+      case "image": out.push(imageHtml(b, sizes)); break;
       case "ul":
       case "ol": {
         const start = b.type === "ol" && b.start !== 1 ? ` start="${b.start}"` : "";
@@ -523,10 +524,10 @@ export const SLACK_TOKEN = /<[@#!][A-Za-z0-9^|._ -]{1,80}>/g;
  * padded with invisible characters so the client does not run the first body
  * line on after it.
  */
-export function renderNewsletterHtml({ title, headline = "", markdown, unsubscribeUrl, preheader = "", dateLabel = "", promote = false }) {
+export function renderNewsletterHtml({ title, headline = "", markdown, unsubscribeUrl, preheader = "", dateLabel = "", promote = false, imageSizes = {} }) {
   const display = headline || title;
   const masthead = mastheadHtml({ banner: !!unsubscribeUrl });
-  const body = blocksToHtml(parseIssue(markdown, { promote }).blocks);
+  const body = blocksToHtml(parseIssue(markdown, { promote }).blocks, { sizes: imageSizes });
   const pre = preheader
     ? `<div style="display:none;max-height:0;overflow:hidden;mso-hide:all;font-size:1px;line-height:1px;color:${NL.ground};">${escapeHtml(preheader)}${"&#847;&zwnj;&nbsp;".repeat(40)}</div>`
     : "";
