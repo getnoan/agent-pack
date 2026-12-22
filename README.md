@@ -255,21 +255,43 @@ the identity set under *Whose agents these are* below: `AGENT_NAME`,
 for market research if your stack is not titled "Market Research", and the people work is handed to: `PARK_ASSIGNEES_CS`,
 `PARK_ASSIGNEES_SALES`, `PARK_ASSIGNEES_ENG`, `HUMAN_IDENTITIES`,
 `FACT_ALIGNMENT_REVIEW_ASSIGNEES` and `REPLY_HUMAN_ASSIGNEES`. For the newsletter:
-`NEWSLETTER_UNSUB_BASE` and `NEWSLETTER_TEST_RECIPIENT`, both required to send, and
-`NEWSLETTER_REPORT_TO` for a report after each send. For results report:
+`NEWSLETTER_UNSUB_BASE` and `NEWSLETTER_TEST_RECIPIENT`, both required to send,
+`NEWSLETTER_REPORT_TO` for a report after each send, and `NEWSLETTER_POLL` to send from NOAN. For results report:
 `RESULTS_REPORT_STACKS` and `PARK_ASSIGNEES_RESULTS_REPORT`. Every workflow forwards them; leave one unset and that
 agent takes the cautious default.
 
 ### Sending a newsletter
 
 An issue is one NOAN asset tagged `Newsletter`: its title is the subject, its
-description the headline, its text the body. It sends the asset's latest
-version, so an issue does not need to be published in NOAN. The audience is everyone carrying a
+description the headline, its text the body. The audience is everyone carrying a
 contact tag, minus anyone tagged `Unsubscribed`. Run `seed-newsletter.mjs` once
-first; it creates both tags and the ledger.
+first; it creates the tags and the ledger.
 
-It only runs when you press the button: **Actions → Newsletter → Run workflow**.
-Nothing here sends on a schedule, or because a tag was added.
+There are two ways to send: from NOAN, or with the button in GitHub.
+
+**From NOAN.** Set the variable `NEWSLETTER_POLL` to `1` and `DRY_RUN` to `0`. The
+agent then checks once an hour.
+
+| Step | In NOAN | What happens |
+|---|---|---|
+| 1 | Tag the asset `Newsletter`, `Test` and one contact tag, the audience | Within the hour a test copy goes to `NEWSLETTER_TEST_RECIPIENT`, and a `[Newsletter] ready to send` task appears on the board |
+| 2 | Read the test, then publish the issue, now or scheduled for later | The next check after it is published sends to the audience, once per contact |
+
+- **The email follows the publish by up to an hour,** plus any delay in GitHub's timer.
+- **To stop a send,** clear the schedule before its time, unpublish the issue before the next
+  check, or comment `no` on the task before you publish.
+- **Publish after the test.** A publish made, or scheduled, before the test went out does not
+  send. Publish again, or schedule it for another time.
+- **An edit needs a new test.** With `Test` still on the asset, the next check sends one.
+- **Send the test before the issue has a slug.** The test send checks that the agent's key
+  cannot publish, and it needs an unpublished asset with no slug to check against.
+- **The agent's key must have Publish assets off** (Settings → API → Agent API Keys). With it
+  on, a publish does not send, because it could be the agent's own.
+- Adding the `Send` tag after the test sends at the next check without publishing. So does a
+  comment starting with `approve` on the task, from an address in `COMMANDERS`.
+
+**With the button: Actions → Newsletter → Run workflow.** It sends the asset's latest version,
+so the issue does not need to be published.
 
 | Step | Set | What happens |
 |---|---|---|
@@ -277,7 +299,7 @@ Nothing here sends on a schedule, or because a tag was added.
 | 2 | `mode` test, `dry_run` 0 | Sends it to `NEWSLETTER_TEST_RECIPIENT`. Read it in your inbox |
 | 3 | `mode` live, `dry_run` 0 | Sends to the audience, once per contact. Refused unless this exact version had a test in the last 7 days |
 
-**You need an unsubscribe page before step 2.** Every issue carries a link, the pack
+**You need an unsubscribe page before any test.** Every issue carries a link, the pack
 does not host one, and the agent refuses to send without `NEWSLETTER_UNSUB_BASE`.
 Your site at that address must handle:
 

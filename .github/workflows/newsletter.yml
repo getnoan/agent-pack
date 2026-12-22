@@ -1,8 +1,13 @@
 # Sends a NOAN asset to every contact carrying a tag, exactly once each.
-# Manual only, on purpose. Nothing here ever fires on a schedule.
+# The button runs one issue by name. The hourly timer runs mode=poll, which sends a test of an
+# issue tagged Test and sends a tested issue once it is published in NOAN or tagged Send.
+# The timer does nothing until the NEWSLETTER_POLL variable is 1, so a fork that does not
+# send newsletters starts no runner.
 name: Newsletter
 
 on:
+  schedule:
+    - cron: "23 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -37,6 +42,7 @@ permissions:
 
 jobs:
   run:
+    if: github.event_name != 'schedule' || vars.NEWSLETTER_POLL == '1'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -97,7 +103,10 @@ jobs:
           STATE_BACKEND: ${{ vars.STATE_BACKEND || 'postgres' }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DRY_RUN: ${{ github.event.inputs.dry_run || vars.DRY_RUN || '1' }}
-          NEWSLETTER_MODE: ${{ github.event.inputs.mode || 'dry-run' }}
+          NEWSLETTER_MODE: ${{ github.event.inputs.mode || (github.event_name == 'schedule' && 'poll') || 'dry-run' }}
+          # No webhook here records who published, so any publish of a tested issue approves it.
+          # The test send checks that this key cannot publish.
+          NEWSLETTER_PUBLISH_APPROVER: anyone
           NEWSLETTER_NONCE: ${{ github.event.inputs.nonce }}
           NEWSLETTER_ASSET: ${{ github.event.inputs.asset }}
           NEWSLETTER_AUDIENCE_TAG: ${{ github.event.inputs.audience_tag }}
@@ -109,6 +118,7 @@ jobs:
           NEWSLETTER_TEST_WINDOW_DAYS: ${{ vars.NEWSLETTER_TEST_WINDOW_DAYS }}
           NEWSLETTER_SEND_AT: ${{ vars.NEWSLETTER_SEND_AT }}
           NEWSLETTER_IMAGE_BASE: ${{ vars.NEWSLETTER_IMAGE_BASE }}
+          NEWSLETTER_NOAN_IMAGE_BASE: ${{ vars.NEWSLETTER_NOAN_IMAGE_BASE }}
           NEWSLETTER_REPORT_TO: ${{ vars.NEWSLETTER_REPORT_TO }}
           NEWSLETTER_ASSIGNEES: ${{ vars.NEWSLETTER_ASSIGNEES }}
           NEWSLETTER_SUMMARY_OUT: ${{ runner.temp }}/newsletter-summary.md
