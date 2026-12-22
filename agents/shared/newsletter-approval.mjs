@@ -102,6 +102,63 @@ export function approvalBindingsOk(approval, { version, tag, recipients, driftPc
   return { ok: true };
 }
 
+// The webhook stores when it received the event, which lands a little after
+// NOAN sets publishedAt.
+const PUBLISH_MATCH_BEFORE_MS = 60_000;
+const PUBLISH_MATCH_AFTER_MS = 15 * 60_000;
+// A scheduled version goes live within about a minute of its time.
+const SCHEDULED_PUBLISH_LATE_MS = 15 * 60_000;
+
+/**
+ * A commander publishing the proofed version in the NOAN app is a yes. The
+ * asset doesn't say who published it, so that comes from the webhook's
+ * asset.published records ({ verb, identityId, actorKind, at }). Only
+ * actorKind "app" counts: API keys, the in-app assistant and connected apps
+ * never approve.
+ *
+ * With `anyone`, there are no webhook records and any publish is a yes, as
+ * long as the proof found that the agent's own key can't publish.
+ */
+export function verdictFromPublish(asset, tested, { events = [], emailOf = () => "", commanders, anyone = false } = {}) {
+  const live = asset?.publishedVersion;
+  if (!live?.id) return null;
+  const no = reason => ({ verdict: null, reason });
+  if (live.id !== asset?.activeVersion?.id) return no("the issue was edited after it was published; publish the latest version");
+  if (!tested?.version || tested.version !== live.id) return no("the published version has not been proofed yet");
+  const publishedAt = Date.parse(live.publishedAt);
+  const proofedAt = Date.parse(tested.at);
+  if (!Number.isFinite(publishedAt) || !Number.isFinite(proofedAt)) return no("the publish time or the proof time cannot be read");
+  if (publishedAt < proofedAt) return no("it was published before this proof was sent; unpublish it and publish it again to approve this proof");
+  const setFor = Date.parse(tested.publishSetFor);
+  if (Number.isFinite(setFor) && publishedAt >= setFor && publishedAt <= setFor + SCHEDULED_PUBLISH_LATE_MS) {
+    return no("it was already scheduled to publish when this proof was sent; unpublish it and publish it again to approve this proof");
+  }
+  if (anyone) {
+    if (tested.keyCanPublish === "yes") return no("the agent's NOAN key can publish assets, so this publish may be the agent's own; turn Publish assets off on the key and send a new test");
+    if (tested.keyCanPublish !== "no") return no("the proof could not check that the agent's NOAN key cannot publish; send a new test while the issue is an unpublished draft with no slug");
+    return { verdict: "approve", by: "a publish in NOAN", at: live.publishedAt, via: "publish" };
+  }
+  const event = (events || [])
+    .filter(e => e?.verb === "asset.published")
+    .filter(e => {
+      const at = Date.parse(e?.at);
+      return at >= publishedAt - PUBLISH_MATCH_BEFORE_MS && at <= publishedAt + PUBLISH_MATCH_AFTER_MS;
+    })
+    .at(-1);
+  if (!event) return no("there is no record of who published it");
+  if (event.actorKind !== "app") return no(`it was published by ${event.actorKind || "an unknown actor"}, not by a person in the NOAN app`);
+  const email = String(emailOf(event.identityId) || "").trim().toLowerCase();
+  if (!isApprover(email, commanders)) return no(`it was published by ${email || "someone"}, who is not a commander`);
+  return { verdict: "approve", by: email, at: live.publishedAt, via: "publish" };
+}
+
+/** The earliest of several verdicts: the first yes or no wins, whichever road it came by. */
+export function firstVerdict(...verdicts) {
+  return verdicts
+    .filter(v => v?.verdict && Number.isFinite(Date.parse(v.at)))
+    .sort((a, b) => Date.parse(a.at) - Date.parse(b.at))[0] || null;
+}
+
 /**
  * The first usable verdict in a task's comments, oldest first.
  *

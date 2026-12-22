@@ -37,7 +37,7 @@ const MARKET_RESEARCH_STACK_TITLE = "Market Research";
 export const FACT_CONTENT_MAX = 20000;
 export const FACT_CONTENT_TARGET = 18000;
 // factSources / factWriteBody live in fact-sources.mjs, shared with brand extract.
-export { factSources, factWriteBody } from "./fact-sources.mjs";
+export { factSources, factWriteBody } from "../shared/fact-sources.mjs";
 
 const MODEL = process.env.MARKET_RESEARCH_MODEL || "claude-opus-5";
 

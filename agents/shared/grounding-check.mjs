@@ -25,7 +25,7 @@
 import { readFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { noanGet, noanGetAll, noanPost, noanPut, findTaskByExternalId, isAgentIdentity, assignResolvedOwner } from "./noan.mjs";
+import { noanGet, noanGetAll, noanPost, findTaskByExternalId, isAgentIdentity, handToHuman } from "./noan.mjs";
 import { DESIGN_DIR } from "./pack-paths.mjs";
 
 /** The deck's slugs come from its config (design/config.json, else the example). */
@@ -110,10 +110,10 @@ export async function checkGrounding({ agents = Object.keys(GROUNDING), dryRun =
     get: noanGet,
     getAll: noanGetAll,
     post: noanPost,
-    assign: async (taskId, id) => noanPut(`/tasks/${taskId}/assignees`, { assigneeIds: [id] }),
+    assign: async (taskId, id) => handToHuman(taskId, { agent: "grounding", assignees: [id], log }),
     findTask: findTaskByExternalId,
     me: async () => noanGet("/me"),
-    assignOwner: async (taskId) => assignResolvedOwner(taskId, { agent: "grounding", log }),
+    assignOwner: async (taskId) => handToHuman(taskId, { agent: "grounding", log }),
   };
   const bySlug = new Map();
   for (const a of agents) for (const s of GROUNDING[a]?.slugs || []) { if (!bySlug.has(s)) bySlug.set(s, []); bySlug.get(s).push(a); }

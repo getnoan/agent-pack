@@ -14,6 +14,8 @@ import { unescapeUi } from "../shared/ui-escaping.mjs";
 import { setUsageContext } from "../shared/usage-log.mjs";
 import { traceFigures, sourceFactIds, renderTrace, periodOf } from "./figure-check.mjs";
 import { draftReport, titleOf, MODEL } from "./results-report-agent.mjs";
+import { stopIfSwitchedOff } from "../shared/agent-switch.mjs";
+import { factSource, assetSources, withSources, ASSET_SOURCES_MAX } from "./asset-sources.mjs";
 
 export const STATE = "results-report";
 const AGENT = "results-report";
@@ -94,6 +96,31 @@ export function createPromptFor({ type, period, facts, check, reason }) {
   ].join("\n");
 }
 
+/** Each fact a traced figure came from, cited over the lines it backs, or over the whole report
+ *  when no line is found. Taken a fact at a time, so every fact is cited before any fact is
+ *  cited twice and the API's 100 never drops a fact entirely. */
+export function reportSources(draft, check, facts) {
+  const byFact = new Map();
+  const label = (f) => `${f.stack} / ${f.block}`;
+  for (const fig of check.traced) {
+    for (const f of new Set(fig.sources.map(s => s.fact))) {
+      const s = factSource(f.id, { text: draft, passage: fig.line, note: label(f) });
+      if (s) byFact.set(f.id, [...(byFact.get(f.id) || []), s]);
+    }
+  }
+  for (const id of sourceFactIds(check, facts)) {
+    if (byFact.has(id)) continue;
+    const s = factSource(id, { note: label(facts.find(x => x.id === id)) });
+    if (s) byFact.set(id, [s]);
+  }
+  const queues = [...byFact.values()].map(q => assetSources(q, draft));
+  const out = [];
+  for (let i = 0; out.length < ASSET_SOURCES_MAX && queues.some(q => i < q.length); i++) {
+    for (const q of queues) if (i < q.length && out.length < ASSET_SOURCES_MAX) out.push(q[i]);
+  }
+  return out;
+}
+
 const APPROVE_HOW = `To save it as an asset, comment \`approve\` on this task (commanders only; the word must start the comment). To drop it, comment \`no\`. Only comments posted after the draft count, and the first yes or no wins. If the facts change before then, the draft is written again.`;
 
 async function fileTask({ externalId, title, details, reason }) {
@@ -118,7 +145,8 @@ async function generate(state, brain, { type, reason = "" }) {
 
   if (DRY_RUN) {
     console.log(`\n${draft}\n\n${trace}`);
-    log(`dry run: ${check.untraced.length ? "would file the untraced figures as a task" : "would post the draft for approval"}; nothing written`);
+    const cited = reportSources(draft, check, facts);
+    log(`dry run: ${check.untraced.length ? "would file the untraced figures as a task" : `would post the draft for approval, citing ${cited.length} asset source(s): ${cited.filter(c => "start" in c).length} over a line, ${cited.filter(c => !("start" in c)).length} over the whole report`}; nothing written`);
     return;
   }
   const next = { ...prior, type, period: period.label, draftedHash: hash };
@@ -154,6 +182,7 @@ async function generate(state, brain, { type, reason = "" }) {
       title: title || `${type} for ${period.label}`,
       description: `${type} for ${period.label}, written from the reporting facts; every figure checked against them.`,
       text: draft,
+      sources: reportSources(draft, check, facts),
       createPrompt: createPromptFor({ type, period: period.label, facts, check, reason }),
     },
   };
@@ -167,7 +196,7 @@ async function closeTask(taskId, comment) {
 
 async function saveAsset(report) {
   const p = report.pending;
-  const body = { title: p.title, description: p.description, text: p.text, createPrompt: p.createPrompt };
+  const body = withSources({ title: p.title, description: p.description, text: p.text, createPrompt: p.createPrompt }, p.sources);
   if (report.assetId) {
     await noanPost(`/assets/${report.assetId}/versions`, body);
     return report.assetId;
@@ -238,6 +267,7 @@ export function restatements(reports, current, periodLabel) {
 }
 
 async function main() {
+  await stopIfSwitchedOff(import.meta.url);
   setUsageContext({ agent: AGENT });
   assertNoanKey();
   assertModelKey();

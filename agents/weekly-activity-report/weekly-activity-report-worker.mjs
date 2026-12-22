@@ -45,6 +45,7 @@ import { sendReportEmail } from "../shared/resend.mjs";
 import { peekState, saveLocalState } from "../shared/state-local.mjs";
 import { renderReportEmailHtml } from "../shared/markdown-email.mjs";
 import { runWeeklyActivityReportAgent, renderReport } from "./weekly-activity-report-agent.mjs";
+import { stopIfSwitchedOff } from "../shared/agent-switch.mjs";
 
 const CONFIG_SLUG = process.env.ACTIVITY_REPORT_CONFIG_BLOCK_SLUG;
 const PLAYBOOK_SLUG = process.env.ACTIVITY_REPORT_PLAYBOOK_BLOCK_SLUG;
@@ -175,6 +176,7 @@ async function fetchGrowthTeamEmails() {
 /* ---------------- main ---------------- */
 
 async function main() {
+  await stopIfSwitchedOff(import.meta.url);
   const now = new Date();
   const nowIso = now.toISOString();
   log(`Weekly activity report starting${DRY_RUN ? " (DRY-RUN)" : ""}`);
@@ -193,7 +195,10 @@ async function main() {
 
   // 1. Tasks — full sweep, no server-side date filter on this endpoint.
   const allTasks = await noanGetAll(`/tasks?per_page=100`);
-  const completedRaw = allTasks.filter(t => t.completed && t.updatedAt && t.updatedAt >= windowStartIso && t.updatedAt <= windowEndIso);
+  const completedRaw = allTasks.filter(t => {
+    const at = t.completedAt || t.updatedAt;
+    return t.completed && at && at >= windowStartIso && at <= windowEndIso;
+  });
   const openedRaw = allTasks.filter(t => t.createdAt && t.createdAt >= windowStartIso && t.createdAt <= windowEndIso);
   const openedIds = new Set(openedRaw.map(t => t.id));
   const completedIds = new Set(completedRaw.map(t => t.id));

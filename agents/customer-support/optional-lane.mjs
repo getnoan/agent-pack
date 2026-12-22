@@ -34,6 +34,7 @@ export const BUSINESS_LANES = Object.freeze([
   "account-lookup.mjs", "brief-agent.mjs", "brief-core.mjs", "brief-reply.mjs", "changelog.mjs", "ci-alert.mjs",
   "course-agent.mjs", "course-reply.mjs", "course-shared.mjs", "grant-activation.mjs", "grant-reply.mjs", "implement-intake.mjs",
   "partner-reply.mjs", "prospector-replies.mjs", "reengage-reply.mjs", "site-programs.mjs", "grant-activate.mjs",
+  "site-forms.mjs", "demo-request.mjs", "site-preview-record.mjs", "lead-gate.mjs", "tag-id.mjs",
 ]);
 
 export async function loadLane(name, fallback = {}, base = import.meta.url) {
